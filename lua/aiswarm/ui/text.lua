@@ -2,8 +2,8 @@
 local T = {}
 
 T.ICONS = {
-  unicode = { running = "●", queued = "○", blocked = "◌", succeeded = "✓", failed = "✗", cancelled = "⊘", attention = "!", starting = "◔", stale = "?", pin = "📌", collapsed = "▸", expanded = "▾", spinner = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }, sep = "│" },
-  ascii   = { running = "*", queued = "o", blocked = ".", succeeded = "+", failed = "x", cancelled = "-", attention = "!", starting = "~", stale = "?", pin = "P", collapsed = ">", expanded = "v", spinner = { "|", "/", "-", "\\" }, sep = "|" },
+  unicode = { running = "●", queued = "○", blocked = "◌", succeeded = "✓", failed = "✗", cancelled = "⊘", attention = "!", starting = "◔", stale = "?", pin = "📌", collapsed = "▸", expanded = "▾", spinner = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }, sep = "│", bar = "┃", gauge_full = "█", gauge_empty = "░", worktree = "⎇", paused = "⏸", reconnecting = "…", bullet = "·" },
+  ascii   = { running = "*", queued = "o", blocked = ".", succeeded = "+", failed = "x", cancelled = "-", attention = "!", starting = "~", stale = "?", pin = "P", collapsed = ">", expanded = "v", spinner = { "|", "/", "-", "\\" }, sep = "|", bar = "|", gauge_full = "#", gauge_empty = ".", worktree = "@", paused = "P", reconnecting = "...", bullet = "." },
 }
 function T.icons()
   local cfg = require("aiswarm").config.ui.icons
@@ -57,6 +57,48 @@ function T.sanitize(s)
   return s
 end
 
+T.ANSI_NAMES = { "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White" }
+
+--- Parse safe SGR colour/bold sequences into highlight spans (SDD-208). Every other control
+--- sequence (OSC, DCS/SOS/PM/APC, charset, non-SGR CSI, C0/C1, DEL) is stripped exactly as
+--- T.sanitize strips it: text between SGR sequences goes through T.sanitize, and the SGR
+--- sequences themselves never reach the buffer. Returns text, spans ({ start, end, hl }).
+function T.parse_sgr(s)
+  if type(s) ~= "string" then return "", {} end
+  local parts, spans, len = {}, {}, 0
+  local fg, bold = nil, false
+  local function emit(seg)
+    local clean = T.sanitize(seg)
+    if clean == "" then return end
+    parts[#parts + 1] = clean
+    if fg then spans[#spans + 1] = { len, len + #clean, fg } end
+    if bold then spans[#spans + 1] = { len, len + #clean, "AISwarmAnsiBold" } end
+    len = len + #clean
+  end
+  local pos = 1
+  while true do
+    local a, b, params = s:find("\27%[([%d;]*)m", pos)
+    if not a then emit(s:sub(pos)); break end
+    emit(s:sub(pos, a - 1))
+    local codes = {}
+    for c in (params .. ";"):gmatch("([^;]*);") do codes[#codes + 1] = tonumber(c) or 0 end
+    local i = 1
+    while i <= #codes do
+      local c = codes[i]
+      if c == 0 then fg, bold = nil, false
+      elseif c == 1 then bold = true
+      elseif c == 22 then bold = false
+      elseif c == 39 then fg = nil
+      elseif c >= 30 and c <= 37 then fg = "AISwarmAnsi" .. T.ANSI_NAMES[c - 29]
+      elseif c >= 90 and c <= 97 then fg = "AISwarmAnsiBright" .. T.ANSI_NAMES[c - 89]
+      elseif c == 38 or c == 48 then i = i + ((codes[i + 1] == 5) and 2 or (codes[i + 1] == 2 and 4 or 0)) end  -- extended colours: skipped
+      i = i + 1
+    end
+    pos = b + 1
+  end
+  return table.concat(parts), spans
+end
+
 --- Relative age text.
 function T.age(seconds)
   if not seconds then return "-" end
@@ -76,6 +118,28 @@ function T.since_iso(iso)
   local ts = require("aiswarm.runtime.util").parse_iso(iso)
   if not ts then return nil end
   return os.time() - ts
+end
+
+--- Escape `%` for Neovim statusline / winbar format strings.
+function T.stl_escape(s)
+  return (tostring(s or ""):gsub("%%", "%%%%"))
+end
+
+--- Render a compact worker capacity gauge (`[██░] 2/3` or `[##.] 2/3`).
+function T.gauge(used, total, cells, icons)
+  icons = icons or T.icons()
+  cells = cells or 3
+  used = math.max(0, tonumber(used) or 0)
+  if type(total) ~= "number" or total <= 0 then
+    return ("[?] %d/?"):format(used)
+  end
+  local ratio = math.min(1, math.max(0, used / total))
+  local filled = math.floor(ratio * cells + 0.5)
+  if used > 0 and filled == 0 then filled = 1 end
+  if used < total and filled >= cells and cells > 1 then filled = cells - 1 end
+  local full = icons.gauge_full or "#"
+  local empty = icons.gauge_empty or "."
+  return ("[%s%s] %d/%d"):format(string.rep(full, filled), string.rep(empty, cells - filled), used, total)
 end
 
 -- ---------------------------------------------------------------- line builder with byte-accurate spans
@@ -101,7 +165,10 @@ local function apply_spans(buf, ns, lines, first, last)
   for i = math.max(1, first), math.min(#lines, last) do
     local l = lines[i]
     for _, sp in ipairs(l[2] or {}) do
-      pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, sp[1], { end_col = math.min(sp[2], #l[1]), hl_group = sp[3], strict = false })
+      pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, sp[1], { end_col = math.min(sp[2], #l[1]), hl_group = sp[3], priority = sp[4], strict = false })
+    end
+    if l.line_hl then
+      pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, 0, { end_row = i, end_col = 0, hl_group = l.line_hl, hl_eol = true, priority = 50, strict = false })
     end
     if l.virt then pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, 0, { virt_text = l.virt, virt_text_pos = "right_align", strict = false }) end
   end
@@ -122,8 +189,54 @@ end
 --- LAZY_THRESHOLD lines) get highlights only around the viewport, refreshed on scroll, so a render
 --- batch stays bounded regardless of task count.
 ---@param lines { [1]: string, [2]: table }[] list of {text, spans}
+-- ---------------------------------------------------------------- ASCII chrome (SDD-211)
+--- UI chrome glyphs and their ASCII forms. Only these are rewritten: user content (titles,
+--- prompts, output) is shown as written.
+T.ASCII_CHROME = { ["·"] = ".", ["…"] = "...", ["×"] = "x", ["▴"] = "^", ["▾"] = "v", ["▸"] = ">", ["→"] = "->",
+  ["—"] = "-", ["–"] = "-", ["⚠"] = "!", ["📌"] = "P", ["┃"] = "|", ["│"] = "|", ["✓"] = "+", ["✗"] = "x", ["●"] = "*", ["○"] = "o" }
+local CHROME_LEAD = "[\194\226\240]"   -- lead bytes of every glyph above
+
+--- Rewrite chrome glyphs to ASCII and remap byte spans. Returns the line unchanged when none occur.
+function T.asciify_line(l)
+  local text = l[1]
+  if not text:find(CHROME_LEAD) then return l end
+  local out, map, pos, n = {}, {}, 1, 0
+  local glyphs = T.ASCII_CHROME
+  while pos <= #text do
+    local rep_s, len
+    local b = text:byte(pos)
+    if b == 194 or b == 226 or b == 240 then
+      for g, r in pairs(glyphs) do if text:sub(pos, pos + #g - 1) == g then rep_s, len = r, #g; break end end
+    end
+    rep_s, len = rep_s or text:sub(pos, pos), len or 1
+    for k = 0, len - 1 do map[pos + k - 1] = n end
+    out[#out + 1] = rep_s
+    n = n + #rep_s
+    pos = pos + len
+  end
+  map[#text] = n
+  local spans = {}
+  for _, sp in ipairs(l[2] or {}) do
+    spans[#spans + 1] = { map[math.min(sp[1], #text)] or n, map[math.min(sp[2], #text)] or n, sp[3], sp[4] }
+  end
+  local res = { table.concat(out), spans }
+  for k, v in pairs(l) do if type(k) ~= "number" then res[k] = v end end
+  return res
+end
+
+--- A chrome string as displayed: ASCII-rewritten when ui.icons = "ascii".
+function T.chrome(s)
+  if require("aiswarm").config.ui.icons ~= "ascii" then return s end
+  return T.asciify_line({ s, {} })[1]
+end
+
 function T.set_lines(buf, ns, lines, opts)
   if not vim.api.nvim_buf_is_valid(buf) then return end
+  if require("aiswarm").config.ui.icons == "ascii" then
+    local conv = {}
+    for i, l in ipairs(lines) do conv[i] = T.asciify_line(l) end
+    lines = conv
+  end
   local texts = {}
   for i, l in ipairs(lines) do texts[i] = l[1] end
   local was = vim.bo[buf].modifiable

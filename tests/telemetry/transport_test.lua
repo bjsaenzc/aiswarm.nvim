@@ -77,11 +77,11 @@ return {
     local h = store().task("T-001").health
     t:ok(h.heartbeat_at and h.output_at and h.activity_at, "three separate timestamps: " .. vim.inspect(h))
     ws.focus("inspector"); local iwin = ws.win_of("inspector")
-    vim.api.nvim_win_set_cursor(iwin, { 5, 0 }); vim.api.nvim_exec_autocmds("CursorMoved", { buffer = ws.buf("inspector") }); ui.flush()
+    vim.api.nvim_win_set_cursor(iwin, { 1, 0 }); vim.api.nvim_exec_autocmds("CursorMoved", { buffer = ws.buf("inspector") }); ui.flush()
     t:eq(require("aiswarm.view_state").output.follow, false)
     wait_state(t, "T-001", terminal)
     vim.wait(500); ui.flush()
-    t:eq(vim.api.nvim_win_get_cursor(iwin)[1], 5, "paused view stayed pinned through completion")
+    t:eq(vim.api.nvim_win_get_cursor(iwin)[1], 1, "paused view stayed pinned through completion")
     t:ok(transport().stats.snapshots - snapshots_before <= 3, "no snapshot per record: " .. (transport().stats.snapshots - snapshots_before))
     -- fresh attach restores the previous activity with its age
     pl.setup(t, root, { follow = true }); t:wait(10000, function() return store().connection.state == "live" end)

@@ -50,6 +50,13 @@ M.actions = {
   refresh  = { label = "Reconcile now", key = "<C-r>", legal = function() return true end },
   scheduler_start = { label = "Start scheduler", key = "S", legal = function() return caps("attempts") and store.scheduler.state ~= "running", "scheduler already running or legacy board" end },
 }
+--- Palette sections (SDD-211).
+M.CATEGORIES = {
+  { id = "navigation", label = "Navigation", names = { "inspect", "output", "report", "transcript", "pin" } },
+  { id = "execution", label = "Execution Control", names = { "edit", "cancel", "retry", "kill", "attach" } },
+  { id = "workspace", label = "Workspace", names = { "new", "pause", "scheduler_start", "refresh", "copy_id" } },
+}
+for _, cat in ipairs(M.CATEGORIES) do for _, n in ipairs(cat.names) do M.actions[n].category = cat.id end end
 M.order = { "inspect", "output", "report", "attach", "edit", "cancel", "retry", "kill", "pin", "transcript", "copy_id", "new", "pause", "scheduler_start", "refresh" }
 
 function M.legal(name, target)
@@ -180,8 +187,80 @@ function M.resolve_id(id, cb)
   require("aiswarm.ui.picker").pick({ prompt = "select a task", on_select = cb })
 end
 
---- Action menu for the current target.
+--- Categorized floating action palette (SDD-211). Legal actions run with Enter or their keycap;
+--- illegal ones stay visible, dimmed, with the reason. Falls back to vim.ui.select without Snacks.
+function M.palette_lines(target)
+  local T = require("aiswarm.ui.text")
+  local lines, rows = {}, {}
+  local by = {}
+  for _, it in ipairs(M.list(target)) do by[it.name] = it end
+  local head
+  if target then
+    local t = store.task(target.task_id)
+    head = ("%s%s · %s"):format(target.task_id, target.ordinal and (" · attempt " .. target.ordinal) or "", t and t.state or "?")
+  else head = "Workspace Actions (no task selected)" end
+  lines[#lines + 1] = { " " .. head, { { 0, #head + 1, "AISwarmTitle" } } }
+  for _, cat in ipairs(M.CATEGORIES) do
+    lines[#lines + 1] = { "" }
+    local l = T.line(); l:add(" " .. cat.label, "AISwarmSection"); lines[#lines + 1] = { l:build() }
+    for _, n in ipairs(cat.names) do
+      local it = by[n]
+      local row = T.line()
+      local cap = "[" .. (it.key or "-") .. "]"
+      row:add("   " .. cap .. string.rep(" ", math.max(1, 8 - #cap)), it.legal and "AISwarmKey" or "AISwarmMuted")
+      row:add(it.label, it.legal and "AISwarmValue" or "AISwarmMuted")
+      if not it.legal then row:add("  (" .. tostring(it.reason) .. ")", "AISwarmHint") end
+      lines[#lines + 1] = { row:build() }
+      rows[#lines] = it
+    end
+  end
+  lines[#lines + 1] = { "" }
+  local foot = " Enter run · keycap runs directly · q/Esc close"
+  lines[#lines + 1] = { foot, { { 0, #foot, "AISwarmHint" } } }
+  return lines, rows
+end
+
 function M.menu(target)
+  if not (package.loaded["snacks"] and _G.Snacks and Snacks.win) then return M.menu_select(target) end
+  local T = require("aiswarm.ui.text")
+  local lines, rows = M.palette_lines(target)
+  local buf = vim.api.nvim_create_buf(false, true)
+  T.set_lines(buf, vim.api.nvim_create_namespace("aiswarm-palette"), lines)
+  vim.bo[buf].modifiable = false
+  local width = 20
+  for _, l in ipairs(lines) do width = math.max(width, T.width(l[1]) + 2) end
+  local prev = vim.api.nvim_get_current_win()
+  local win
+  local function close()
+    if win and win:valid() then win:close() end
+    if vim.api.nvim_win_is_valid(prev) then pcall(vim.api.nvim_set_current_win, prev) end
+  end
+  local function run(it)
+    if not it then return end
+    close()
+    if not it.legal then return A().warn(it.reason) end
+    -- the target captured when the palette opened: execution re-validates revision/state (SDD-052)
+    vim.schedule(function() M.run(it.name, target) end)
+  end
+  local keys = {
+    ["<CR>"] = function() run(rows[vim.api.nvim_win_get_cursor(win.win)[1]]) end,
+    q = close, ["<Esc>"] = close,
+  }
+  for _, it in pairs(rows) do
+    if it.key and it.key ~= "<CR>" then keys[it.key] = function() run(it) end end
+  end
+  win = Snacks.win({ buf = buf, width = math.min(width, vim.o.columns - 4), height = math.min(#lines, vim.o.lines - 4), border = "rounded", title = " actions ", title_pos = "center",
+    enter = true, zindex = Snacks.win.zindex(60), backdrop = false, bo = { bufhidden = "wipe" }, wo = { cursorline = true, wrap = false }, keys = keys })
+  -- start on the first legal action
+  local first
+  for i = 1, #lines do if rows[i] and rows[i].legal then first = i; break end end
+  if first then pcall(vim.api.nvim_win_set_cursor, win.win, { first, 0 }) end
+  M.last_palette = { win = win, buf = buf, rows = rows, lines = lines }
+  return win
+end
+
+--- Plain vim.ui.select menu (no Snacks).
+function M.menu_select(target)
   local items = M.list(target)
   local labels = {}
   for _, it in ipairs(items) do

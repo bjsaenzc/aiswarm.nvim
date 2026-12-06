@@ -201,4 +201,106 @@ return {
     ui.flush()
     t:eq(store().task("T-002").display, "Queued", "downstream unblocked"); t:ok(not ui.text(ws.buf("tasks")):find("blocked by"))
   end },
+  -- ------------------------------------------------------------ SDD-210
+  { id = "composer.styled_card_draft_chooser_and_dag_picker", tasks = { "SDD-210" }, suites = { "core" }, run = function(t)
+    need_snacks(t); ui.screen(140, 45)
+    local root, A = ui.board_with_tasks(t, 3, { name = "card" })
+    C().DRAFT_DEBOUNCE_MS = 20
+    local function close_all() for _, s in pairs(C().open_bufs) do s.closed = true; if s.win and s.win:valid() then s.win:close() end end end
+    t:defer(close_all)
+    local orig_pick = Snacks.picker.pick
+    t:defer(function() Snacks.picker.pick = orig_pick end)
+    local captured
+    Snacks.picker.pick = function(o) captured = o; return { close = function() end } end
+    -- (a) multi-select dependency picker: one confirm writes sorted ids once
+    local buf = C().open({ fresh = true }); vim.cmd("stopinsert")
+    C().pick_dependencies(buf)
+    t:ok(captured and #captured.items == 3, "all other tasks offered")
+    local hints = 0
+    local orig_hints = C().render_hints
+    C().render_hints = function(b) hints = hints + 1; return orig_hints(b) end
+    captured.confirm({ selected = function() return { captured.items[3], captured.items[1] } end, close = function() end }, captured.items[3])
+    vim.wait(50)
+    C().render_hints = orig_hints
+    local fields = C().parse(ui.lines(buf))
+    t:eq(fields.Dependencies, "T-001, T-003", "sorted ids written in one pass"); t:eq(hints, 1, "one field write")
+    -- reopening the picker preselects the current dependencies
+    C().pick_dependencies(buf)
+    local pre = vim.tbl_map(function(it) return it.id end, vim.tbl_filter(function(it) return it.selected end, captured.items))
+    t:eq(pre, { "T-001", "T-003" })
+    -- dependency pills: per-id state glyph
+    local function virt(b, nsid)
+      local out = {}
+      for _, m in ipairs(vim.api.nvim_buf_get_extmarks(b, nsid, 0, -1, { details = true })) do
+        for _, c in ipairs(m[4].virt_text or {}) do out[#out + 1] = c[1] end
+        for _, vl in ipairs(m[4].virt_lines or {}) do for _, c in ipairs(vl) do out[#out + 1] = c[1] end end
+      end
+      return table.concat(out, "|")
+    end
+    local nsid = vim.api.nvim_create_namespace("aiswarm-composer")
+    t:match(virt(buf, nsid), "T%-001 ○"); t:match(virt(buf, nsid), "simulated"); t:match(virt(buf, nsid), " shared ")
+    close_all()
+    -- cycle warning: editing T-001 to depend on T-002, which already depends on T-001
+    store().task("T-002").depends_on = { "T-001" }
+    local ebuf = C().open({ edit = "T-001" })
+    C().pick_dependencies(ebuf)
+    local t2 = vim.tbl_filter(function(it) return it.id == "T-002" end, captured.items)[1]
+    t:eq(t2.cycle, true, "picker marks the entry that would close a cycle")
+    local seen = pl.capture_notify(function() C().apply_dependencies(ebuf, { "T-002" }) end)
+    t:match(seen[1].msg, "cycle")
+    t:match(virt(ebuf, nsid), "cycle", "inline cycle check on the Dependencies line")
+    store().task("T-002").depends_on = {}
+    close_all()
+    -- (d) show_errors: diagnostics plus virt_lines beneath the field
+    local vbuf = C().open({ fresh = true }); vim.cmd("stopinsert")
+    vim.api.nvim_buf_set_lines(vbuf, 1, 2, false, { "Provider:     claude" })
+    vim.api.nvim_buf_set_lines(vbuf, 7, -1, false, { "do it" })
+    pl.capture_notify(function() C().submit(vbuf) end)
+    t:eq(#vim.diagnostic.get(vbuf), 1)
+    local em = vim.api.nvim_buf_get_extmarks(vbuf, C().err_ns, 0, -1, { details = true })
+    t:eq(#em, 1); t:eq(em[1][2], 1, "annotation under the Provider line"); t:match(virt(vbuf, C().err_ns), "unavailable")
+    close_all()
+    -- (b) draft chooser: two drafts -> chooser (new blank first), one draft -> direct resume
+    for _, title in ipairs({ "first draft", "second draft" }) do
+      local b = C().open({ fresh = true }); vim.cmd("stopinsert")
+      vim.api.nvim_buf_set_lines(b, 0, 1, false, { "Title:        " .. title })
+      vim.api.nvim_buf_set_lines(b, 7, -1, false, { title .. " prompt" })
+      C().flush_draft(b); close_all()
+    end
+    for _, d in ipairs(C().drafts()) do if d.Title ~= "first draft" and d.Title ~= "second draft" then C().discard_draft(d.draft_id) end end
+    t:eq(#C().drafts(), 2)
+    captured = nil
+    t:eq(C().open({}), nil, "chooser instead of a silent resume")
+    t:ok(captured and captured.items[1].fresh, "+ New blank task listed first"); t:eq(#captured.items, 3)
+    local second = vim.tbl_filter(function(it) return it.draft and it.draft.Title == "first draft" end, captured.items)[1]
+    t:match(second.text, "^first draft · .+ · first draft prompt")
+    captured.confirm({ close = function() end }, second); vim.wait(50)
+    local cb = vim.api.nvim_get_current_buf()
+    t:eq(ui.lines(cb)[1], "Title:        first draft", "chosen draft opened")
+    close_all()
+    C().open({}); captured.confirm({ close = function() end }, captured.items[1]); vim.wait(50)
+    t:eq(ui.lines(vim.api.nvim_get_current_buf())[1], "Title:        ", "new blank task opened")
+    close_all()
+    C().discard_draft(C().drafts()[1].draft_id)
+    for _, d in ipairs(C().drafts()) do if d.Title == "" or d.Title == nil then C().discard_draft(d.draft_id) end end
+    t:eq(#C().drafts(), 1)
+    captured = nil
+    local rb = C().open({})
+    t:eq(captured, nil, "single draft resumes without a chooser"); t:ok(rb and vim.api.nvim_buf_is_valid(rb))
+    close_all()
+    -- (c) :AISwarm new --legacy without a range
+    local lb = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_set_current_buf(lb)
+    vim.api.nvim_buf_set_lines(lb, 0, -1, false, { "#: title = legacy import", "#: provider = mock", "---", "legacy body" })
+    local cmds = require("aiswarm.commands")
+    local function run_new_legacy() cmds.run({ args = "new --legacy", range = 0, line1 = 1, line2 = 1 }) end
+    run_new_legacy()
+    local _, lst = current_composer()
+    t:eq(lst.fields.Title, "legacy import"); t:eq(C().parse(ui.lines(lst.buf)).Title, "legacy import")
+    close_all()
+    local plain = vim.api.nvim_create_buf(true, false); vim.api.nvim_set_current_buf(plain)
+    vim.api.nvim_buf_set_lines(plain, 0, -1, false, { "just text" })
+    seen = pl.capture_notify(function() run_new_legacy() end)
+    t:match(seen[1].msg, "%-%-legacy requires a visual range or a buffer containing #: headers")
+  end },
 }

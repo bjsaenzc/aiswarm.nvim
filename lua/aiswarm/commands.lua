@@ -14,6 +14,15 @@ M.subcommands = {
     end
     local legacy, fresh = false, false
     for _, w in ipairs(args or {}) do if w == "--legacy" then legacy = true elseif w == "--fresh" then fresh = true end end
+    if legacy and not prefill then
+      -- no range: import the whole buffer when it carries #: headers, otherwise say so (SDD-210)
+      local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+      local has_header = false
+      for _, l in ipairs(lines) do if l:match("^#:") then has_header = true; break end end
+      if not has_header then return A().err("--legacy requires a visual range or a buffer containing #: headers") end
+      prefill = lines
+      source = { path = vim.api.nvim_buf_get_name(0), line1 = 1, line2 = #lines }
+    end
     require("aiswarm.ui").new(prefill, { legacy = legacy, source = source, fresh = fresh })
   end },
   activity  = { desc = "Combined activity view",             run = function() A().activity() end },

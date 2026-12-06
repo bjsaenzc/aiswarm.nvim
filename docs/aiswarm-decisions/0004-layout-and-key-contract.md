@@ -26,14 +26,23 @@ This resolves the specification gap at ≥110 columns with 24–27 rows by choos
 
 | Context | Keys |
 |---|---|
-| any pane | `Tab`/`S-Tab` cycle focus Tasks → Inspector → Activity (only visible panes); `q` closes the workspace; `?` action menu; `Ctrl-r` reconciliation; `P` toggle dispatch pause; `n` compose |
-| tasks | `j/k` move; `Enter` inspect (focus inspector; narrow: navigate in); `t` Output tab; `R` Report tab; `g` attach tmux explicitly; `e` edit queued; `x` cancel; `r` retry; `/` filter; `zc/zo` collapse/expand group; `1-5` jump to group |
-| inspector | `[`/`]` or `H`/`L` switch tabs; `p` pin/unpin; `f` pause/resume *view following* (Output/Activity tabs only); `G` jump to end; `o` open full transcript; `Backspace`/`Esc` back to tasks (narrow only) |
-| activity | `f` pause/resume view following, `G` end, `/` filter, `p` pin scope |
+| any pane | `Tab`/`S-Tab` cycle focus Tasks → Inspector → Activity (only visible panes); `M-1`/`M-2`/`M-3` focus the `[1]` Tasks, `[2]` Inspector, `[3]` Activity pane directly; `q` closes the workspace; `?` categorized action palette; `Ctrl-r` reconciliation; `P` toggle dispatch pause; `n` compose |
+| tasks | `j/k` move; `Enter` inspect (focus inspector; narrow: navigate in); `t` Output tab; `R` Report tab; `g` attach tmux explicitly; `e` edit queued; `x` cancel; `r` retry; `/` filter; `zc/zo` collapse/expand group; `1-5` filter chips (All, Running, Queued, Attention, Finished); `]a`/`[a` next/previous attention task |
+| inspector | `[`/`]` or `H`/`L` switch tabs; `p` pin/unpin; `f` pause/resume *view following* (Output/Activity tabs only); `G` jump to end; `o` open full transcript; Output: `/` search, `n`/`N` next/previous match, `c` SGR colour, first `Esc` clears the search; Activity tab: `a` current attempt / all attempts; `Enter` opens a file, selects an attempt or expands the prompt preview; `Backspace`/`Esc` back to tasks |
+| activity | `f` pause/resume view following, `G` end, `/` filter (`task:`, `attempt:`, `provider:`, `kind:`, `level:`), `p` pin scope (never the inspector pin), `a` pinned attempt / all attempts, `]a`/`[a` attention jumps |
 | composer | `Ctrl-s`/`:w` submit; `Esc` (normal mode) closes to a saved draft; `Ctrl-a` toggles Advanced fields; `Ctrl-p` provider picker; `Ctrl-d` dependency picker |
 | cancel confirmation | inline prompt naming task and attempt; `y`/`Enter` confirm, `n`/`Esc` abort; focus returns to the invoking pane |
 
 `Ctrl-w` keeps Neovim's window semantics.
+
+**Amendment (2026-12-06, SDD-211):** the original contract said "`1-5` jump to group". The workspace has
+always bound `1-5` to the filter chips shown in the list header, and the UI evolution series added
+numbered pane badges (`[1]`, `[2]`, `[3]`) in the winbars. Rather than overload the digits, `1-5`
+stay the filter chips (one keystroke per visible chip, matching the header order) and pane jumps
+use `M-1`/`M-2`/`M-3`, which work from every pane and never collide with counts or filters. Group
+headers remain reachable with `j/k` plus `za/zc/zo`, and attention rows with `]a`/`[a`. The footer
+hints (`hint_variants()`), these keymaps, this ADR and `doc/aiswarm.txt` change together; the
+SDD-211 key-contract test fails if an advertised footer key has no handler.
 
 ## Selection rules
 

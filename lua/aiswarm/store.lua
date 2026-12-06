@@ -34,6 +34,7 @@ function S.subscribe(fn)
   return function() for i, f in ipairs(S._subs) do if f == fn then table.remove(S._subs, i); return end end end
 end
 function S.emit(change)
+  if change.kind == "health" and change.ids then S._refresh_attention(change.ids) end
   S.version = S.version + 1
   S._cache = {}
   change.version = S.version
@@ -144,16 +145,49 @@ function S.apply_activity(rec)
   return true
 end
 
-function S._refresh_attention()
-  for id, t in pairs(S.tasks) do
-    if t.state == "failed" then
-      local cur = S.attention[id]
-      local reason = t.outcome and t.outcome.reason == "orphaned" and "orphaned" or "failed"
-      if not cur or cur.reason ~= reason or cur.outcome_at ~= (t.outcome and t.outcome.finished_at) then
-        S.attention[id] = { reason = reason, at = t.outcome and t.outcome.finished_at, outcome_at = t.outcome and t.outcome.finished_at, acknowledged = false }
-      end
-    elseif S.attention[id] and S.attention[id].reason ~= "input_required" then S.attention[id] = nil end
+--- Why a task needs a human (SDD-205): failed/orphaned outcomes, running agents waiting for input, and
+--- running agents whose telemetry went stale. Returns reason, at (timestamp), key (identity of the episode).
+local function attention_reason(t)
+  if t.state == "failed" then
+    local at = t.outcome and t.outcome.finished_at
+    return (t.outcome and t.outcome.reason == "orphaned") and "orphaned" or "failed", at, at
   end
+  if t.state == "running" and t.health then
+    local h = t.health
+    if h.input_required ~= nil then
+      local req = type(h.input_required) == "table" and h.input_required.request_id or nil
+      return "input_required", h.activity_at, req or h.activity_at
+    end
+    if h.stale == true then return "stale", h.heartbeat_at, h.heartbeat_at or "stale" end
+  end
+  return nil
+end
+S.attention_reason = attention_reason
+
+local function refresh_one(id, t)
+  local cur = S.attention[id]
+  local reason, at, key = attention_reason(t)
+  if reason then
+    -- the same episode keeps its acknowledgement; a new reason or episode raises attention again
+    if not cur or cur.reason ~= reason or cur.key ~= key then
+      S.attention[id] = { reason = reason, at = at or (cur and cur.reason == reason and cur.at) or nil, key = key, outcome_at = reason ~= "stale" and reason ~= "input_required" and at or nil, acknowledged = false }
+    end
+  elseif cur then
+    -- an input request reported only through activity (no health yet) stays until the run ends
+    if not (cur.reason == "input_required" and not cur.key and t.state == "running") then S.attention[id] = nil end
+  end
+end
+
+--- Sync S.attention with task state/health. ids limits the work to those tasks (health updates).
+function S._refresh_attention(ids)
+  if ids then
+    for _, id in ipairs(ids) do
+      local t = S.tasks[id]
+      if t then refresh_one(id, t) else S.attention[id] = nil end
+    end
+    return
+  end
+  for id, t in pairs(S.tasks) do refresh_one(id, t) end
   for id in pairs(S.attention) do if not S.tasks[id] then S.attention[id] = nil end end
 end
 function S.acknowledge(id) if S.attention[id] then S.attention[id].acknowledged = true; S.emit({ kind = "attention" }) end end
@@ -187,8 +221,13 @@ function S.capability(name) return S.board.capabilities and S.board.capabilities
 local GROUP_ORDER = { running = 1, attention = 2, queued = 3, finished = 4 }
 S.GROUPS = { "running", "attention", "queued", "finished" }
 local function group_of(t)
-  if t.state == "running" then return "running" end
   if t.state == "failed" then return "attention" end
+  if t.state == "running" then
+    -- escalation keeps t.state truthful ("running") while surfacing the task for intervention
+    local h = t.health
+    if h and (h.input_required ~= nil or h.stale == true) then return "attention" end
+    return "running"
+  end
   if t.state == "queued" then return "queued" end
   return "finished"
 end
@@ -222,7 +261,21 @@ function S.grouped(filter)
   end)
   table.sort(groups.queued, P.compare_queue)
   local function finished_at(t) return t.outcome and t.outcome.finished_at or t.updated_at or "" end
-  table.sort(groups.attention, function(a, b) local fa, fb = finished_at(a), finished_at(b); if fa ~= fb then return fa > fb end return a.id < b.id end)
+  -- attention: unacknowledged first, then input requests, failures/orphans, stale telemetry; newest, then id
+  local RANK = { input_required = 1, failed = 2, orphaned = 2, stale = 3 }
+  local function attn_key(t)
+    local reason, at = attention_reason(t)
+    local a = S.attention[t.id]
+    return (a and not a.acknowledged) and 0 or 1, RANK[reason or "failed"] or 4, at or finished_at(t)
+  end
+  table.sort(groups.attention, function(a, b)
+    local ua, ra, ta = attn_key(a)
+    local ub, rb, tb = attn_key(b)
+    if ua ~= ub then return ua < ub end
+    if ra ~= rb then return ra < rb end
+    if ta ~= tb then return ta > tb end
+    return a.id < b.id
+  end)
   table.sort(groups.finished, function(a, b) local fa, fb = finished_at(a), finished_at(b); if fa ~= fb then return fa > fb end return a.id < b.id end)
   local res = { groups = groups, total = total, shown = shown }
   S._cache[key] = res
@@ -240,6 +293,17 @@ function S.counts()
   c.unacknowledged = S.unacknowledged()
   S._cache.counts = c
   return c
+end
+--- Aggregate session cost (USD) across known attempts when reported; returns nil if none reported.
+function S.session_cost()
+  if S._cache.session_cost ~= nil then return S._cache.session_cost or nil end
+  local total, any = 0, false
+  for _, a in pairs(S.attempts) do
+    local c = type(a.usage) == "table" and a.usage.cost_usd or nil
+    if type(c) == "number" then total = total + c; any = true end
+  end
+  S._cache.session_cost = any and total or false
+  return any and total or nil
 end
 --- Activity filtered by scope { task_id?, attempt_id?, kinds?: set, min_level?: string, text?: string, show_hidden?: boolean }.
 function S.activity_for(scope)

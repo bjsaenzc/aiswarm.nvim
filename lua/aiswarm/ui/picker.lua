@@ -39,8 +39,8 @@ local function preview(ctx)
   local I = require("aiswarm.ui.inspector")
   local attempt = store.current_attempt(t.id)
   local paths = I.paths(t, attempt)
-  ctx.preview:set_title(t.id .. " · " .. (t.display or t.state))
-  ctx.preview:set_lines({ "loading…" })
+  ctx.preview:set_title(T.chrome(t.id .. " · " .. (t.display or t.state)))
+  ctx.preview:set_lines({ T.chrome("loading…") })
   local picker = ctx.picker
   local function is_current()
     if not picker or picker.closed then return false end
@@ -62,13 +62,20 @@ local function preview(ctx)
 end
 
 --- Open the picker. opts.on_select(task_id) overrides the default inspect action.
+M.REFRESH_DEBOUNCE_MS = 300
+M.stats = { finds = 0, refreshes = 0 }
+
 function M.pick(opts)
   opts = opts or {}
+  H.ensure()
   if not pcall(require, "snacks") then return A().err("snacks.nvim is required") end
-  local unsub
+  local unsub, refresh_timer
+  local function stop_timer()
+    if refresh_timer then local tm = refresh_timer; refresh_timer = nil; pcall(tm.stop, tm); pcall(tm.close, tm) end
+  end
   local picker = Snacks.picker.pick({
     title = opts.prompt or "aiswarm tasks",
-    finder = function() return items() end,
+    finder = function() M.stats.finds = M.stats.finds + 1; return items() end,
     format = format,
     preview = preview,
     confirm = function(p, item)
@@ -93,14 +100,33 @@ function M.pick(opts)
       ["<c-y>"] = { "aiswarm_retry", mode = { "n", "i" }, desc = "retry" },
       ["<c-g>"] = { "aiswarm_attach", mode = { "n", "i" }, desc = "attach" },
     } } },
-    on_close = function() if unsub then unsub(); unsub = nil end; M.current = nil end,
+    on_close = function() stop_timer(); if unsub then unsub(); unsub = nil end; M.current = nil end,
   })
   M.current = picker
+  -- SDD-212: bursts of control/snapshot/health changes coalesce into one refresh per window,
+  -- and the cursor stays on the same task id when it is still listed
+  local function refresh()
+    refresh_timer = nil
+    if picker.closed then return end
+    local cur = picker:current({ resolve = false })
+    local keep = cur and cur.id
+    M.stats.refreshes = M.stats.refreshes + 1
+    picker:find({ refresh = true, on_done = function()
+      if not keep or picker.closed then return end
+      for i, it in ipairs(picker:items()) do
+        if it.id == keep then pcall(picker.list.move, picker.list, i, true); break end
+      end
+    end })
+  end
   unsub = store.subscribe(function(change)
     if change.kind == "activity" or change.kind == "connection" then return end
-    if picker.closed then return end
-    -- re-run the finder; Snacks keeps the input pattern and re-matches
-    vim.schedule(function() if not picker.closed then picker:find({ refresh = true }) end end)
+    if picker.closed or refresh_timer then return end
+    refresh_timer = vim.uv.new_timer()
+    local tm = refresh_timer
+    tm:start(M.REFRESH_DEBOUNCE_MS, 0, vim.schedule_wrap(function()
+      pcall(tm.close, tm)
+      if refresh_timer == tm then refresh() end
+    end))
   end)
   return picker
 end
