@@ -7,6 +7,19 @@ H.GROUPS = {
   AISwarmKey = "Identifier", AISwarmId = "Identifier", AISwarmProvider = "Comment", AISwarmStderr = "DiagnosticWarn",
   AISwarmStale = "DiagnosticWarn", AISwarmAttention = "DiagnosticError", AISwarmSection = "Statement", AISwarmField = "Label",
   AISwarmValue = "Normal", AISwarmHint = "Comment", AISwarmError = "ErrorMsg",
+  AISwarmBorderActive = "DiagnosticInfo", AISwarmBorderDim = "FloatBorder",
+  AISwarmWinBarActive = "Title", AISwarmWinBarDim = "Comment",
+  AISwarmTabActive = "Visual", AISwarmTabInactive = "Comment",
+  AISwarmChipActive = "IncSearch", AISwarmChipInactive = "Comment",
+  AISwarmRowSelected = "CursorLine",
+  AISwarmBadgeAttention = "DiagnosticError", AISwarmBadgeRunning = "DiagnosticInfo",
+  AISwarmBadgeDone = "DiagnosticOk", AISwarmBadgeBlocked = "DiagnosticWarn",
+  -- SGR colours for the optional coloured Output view (SDD-208)
+  AISwarmAnsiBlack = "Comment", AISwarmAnsiRed = "DiagnosticError", AISwarmAnsiGreen = "DiagnosticOk", AISwarmAnsiYellow = "DiagnosticWarn",
+  AISwarmAnsiBlue = "DiagnosticInfo", AISwarmAnsiMagenta = "Constant", AISwarmAnsiCyan = "DiagnosticHint", AISwarmAnsiWhite = "Normal",
+  AISwarmAnsiBrightBlack = "NonText", AISwarmAnsiBrightRed = "ErrorMsg", AISwarmAnsiBrightGreen = "String", AISwarmAnsiBrightYellow = "WarningMsg",
+  AISwarmAnsiBrightBlue = "Function", AISwarmAnsiBrightMagenta = "Special", AISwarmAnsiBrightCyan = "Type", AISwarmAnsiBrightWhite = "Title",
+  AISwarmAnsiBold = "Bold",
 }
 H.STATE = { running = "AISwarmRunning", queued = "AISwarmQueued", blocked = "AISwarmBlocked", succeeded = "AISwarmDone", failed = "AISwarmFailed",
   cancelled = "AISwarmCancelled", starting = "AISwarmRunning", stale = "AISwarmStale" }
@@ -20,6 +33,13 @@ function H.setup()
   H.apply()
   local aug = vim.api.nvim_create_augroup("AISwarmHighlights", { clear = true })
   vim.api.nvim_create_autocmd("ColorScheme", { group = aug, callback = H.apply })
+  H._initialized = true
+end
+
+--- Idempotent highlight setup for setup() and lazy UI entry points.
+function H.ensure()
+  if H._initialized then return end
+  H.setup()
 end
 
 function H.for_task(t)

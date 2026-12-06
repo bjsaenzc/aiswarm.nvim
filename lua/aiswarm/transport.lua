@@ -298,7 +298,8 @@ function M.statusline()
   if store.connection.state == "offline" or store.connection.state == "incompatible" then return "aiswarm: " .. store.connection.state end
   local c = store.counts()
   if c.all == 0 then return "" end
-  return ("%sR:%d A:%d ✓%d ✗%d"):format(store.scheduler.paused and "⏸ " or "", c.queued, c.running, c.states.succeeded or 0, (c.states.failed or 0) + (c.states.cancelled or 0))
+  local icons = require("aiswarm.ui.text").icons()
+  return ("%sR:%d A:%d %s%d %s%d"):format(store.scheduler.paused and (icons.paused .. " ") or "", c.queued, c.running, icons.succeeded, c.states.succeeded or 0, icons.failed, (c.states.failed or 0) + (c.states.cancelled or 0))
 end
 
 --- Compatibility push bridge (SDD-090): a low-volume control event pushed by aiswarm-push

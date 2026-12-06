@@ -7,9 +7,10 @@ function V.reset()
   V.pinned = nil            -- { task_id, attempt_id, tab }
   V.filter = { text = "", group = "all" }
   V.collapsed = { running = false, attention = false, queued = false, finished = false }
-  V.feed = { follow = true, unread = 0, pinned = nil, filters = { min_level = "info", show_hidden = false, text = "" } }
-  V.output = { follow = true, unread = 0, wrap = false, stream = "stdout", search = nil }
+  V.feed = { follow = true, unread = 0, pinned = nil, scope_all_attempts = false, medium_combined = false, filters = { min_level = "info", show_hidden = false, text = "" } }
+  V.output = { follow = true, unread = 0, wrap = false, stream = "stdout", search = nil, match = nil, ansi_color = false }
   V.focus = "tasks"
+  V.spinner_frame = 0
   V.version = 0
 end
 V.reset()

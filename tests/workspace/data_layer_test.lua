@@ -223,4 +223,41 @@ return {
     local linked = vim.api.nvim_get_hl(0, { name = "AISwarmDone" })
     t:eq(linked.link, "DiagnosticOk")
   end },
+  -- ------------------------------------------------------------ SDD-201
+  { id = "highlights.global_registry_and_layered_tokens", tasks = { "SDD-201" }, suites = { "core" }, isolated = true, run = function(t)
+    pl.unload()
+    local root = sb.legacy_board(t, "hl")
+    vim.api.nvim_set_hl(0, "AISwarmBorderActive", { fg = "#123456" })
+    local A = pl.setup(t, root)
+    local expected_links = {
+      AISwarmBorderDim = "FloatBorder", AISwarmWinBarActive = "Title", AISwarmWinBarDim = "Comment",
+      AISwarmTabActive = "Visual", AISwarmTabInactive = "Comment",
+      AISwarmChipActive = "IncSearch", AISwarmChipInactive = "Comment",
+      AISwarmRowSelected = "CursorLine",
+      AISwarmBadgeAttention = "DiagnosticError", AISwarmBadgeRunning = "DiagnosticInfo",
+      AISwarmBadgeDone = "DiagnosticOk", AISwarmBadgeBlocked = "DiagnosticWarn",
+    }
+    for group, target in pairs(expected_links) do
+      local hl = vim.api.nvim_get_hl(0, { name = group })
+      t:eq(hl.link, target, group .. " linked at setup() before workspace open")
+    end
+    t:eq(vim.api.nvim_get_hl(0, { name = "AISwarmBorderActive" }).fg, 0x123456, "user override preserved on setup()")
+    vim.cmd("doautocmd ColorScheme")
+    t:eq(vim.api.nvim_get_hl(0, { name = "AISwarmBorderActive" }).fg, 0x123456, "user override survives ColorScheme")
+    -- Also verify lazy UI entry ensures highlights when setup() was not called
+    -- (Neovim cannot undefine a group, so observe the fresh module being initialized and applied.)
+    pl.unload()
+    local Hl = require("aiswarm.ui.highlights")
+    t:eq(Hl._initialized, nil, "fresh highlights module is not initialized before UI entry")
+    local applied = 0
+    local orig_apply = Hl.apply
+    Hl.apply = function() applied = applied + 1; return orig_apply() end
+    t:defer(function() Hl.apply = orig_apply end)
+    pl.capture_notify(function() require("aiswarm.ui").pick() end)
+    t:eq(Hl._initialized, true, "lazy ui.pick() ensures highlights")
+    t:eq(applied, 1, "highlights applied exactly once on lazy entry")
+    pl.capture_notify(function() require("aiswarm.ui").pick() end)
+    t:eq(applied, 1, "ensure() is idempotent across repeated entries")
+    t:eq(vim.api.nvim_get_hl(0, { name = "AISwarmTabActive" }).link, "Visual", "AISwarmTabActive resolves after lazy entry")
+  end },
 }
