@@ -299,7 +299,30 @@ function M.has_motion_timer() return M._motion_timer ~= nil end
 M.HEALTH_REDRAW_MS = 250
 function M.mark_tasks_throttled()
   if M._health_timer then return end
-  M._health_timer = vim.defer_fn(function() M._health_timer = nil; R.mark("tasks") end, M.HEALTH_REDRAW_MS)
+  -- a uv timer (not defer_fn) so close/suspend can cancel it deterministically (SDD-212)
+  local tm = vim.uv.new_timer()
+  M._health_timer = tm
+  tm:start(M.HEALTH_REDRAW_MS, 0, vim.schedule_wrap(function()
+    pcall(tm.close, tm)
+    if M._health_timer ~= tm then return end
+    M._health_timer = nil
+    R.mark("tasks")
+  end))
+end
+
+function M.stop_health_timer()
+  local tm = M._health_timer
+  if not tm then return end
+  M._health_timer = nil
+  pcall(tm.stop, tm); pcall(tm.close, tm)
+end
+
+--- Active workspace timers (for leak checks).
+function M.active_timers()
+  local n = 0
+  if M._health_timer then n = n + 1 end
+  if M._motion_timer then n = n + 1 end
+  return n
 end
 
 local function wb_seg(text, hl, base_hl)
@@ -627,6 +650,7 @@ function M.on_close(opts)
   M._released = true
   M._suspended = nil
   M.stop_motion_timer()
+  M.stop_health_timer()
   -- release only view resources: never the scheduler, workers or the session
   for _, unsub in ipairs(M.subs) do pcall(unsub) end
   M.subs = {}
@@ -708,11 +732,13 @@ function M.suspend(opts)
     end
   end
   M.stop_motion_timer()
+  M.stop_health_timer()
   local layout = M.layout
   M.layout = nil
   layout.opts.on_close = function() end
   pcall(layout.close, layout)
   M.wins = {}
+  require("aiswarm.ui.inspector").enforce_bounds()
   M._suspended = snap
   local win = editing_window()
   pcall(vim.api.nvim_set_current_win, win)

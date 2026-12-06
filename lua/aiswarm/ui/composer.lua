@@ -8,6 +8,8 @@ local backend = require("aiswarm.backend")
 local project = require("aiswarm.project")
 local ns = vim.api.nvim_create_namespace("aiswarm-composer")
 local diag_ns = vim.api.nvim_create_namespace("aiswarm-composer-diagnostics")
+local err_ns = vim.api.nvim_create_namespace("aiswarm-composer-errors")
+M.err_ns = err_ns
 
 M.FIELDS = { "Title", "Provider", "Isolation", "Dependencies", "Priority", "Timeout" }
 M.ADVANCED = { Dependencies = true, Priority = true, Timeout = true }
@@ -145,7 +147,9 @@ end
 -- ---------------------------------------------------------------- UI
 local function state_of(buf) return M.open_bufs[buf] end
 
+--- Diagnostics plus inline virt_lines annotations directly beneath each offending field (SDD-210).
 local function show_errors(buf, errors)
+  vim.api.nvim_buf_clear_namespace(buf, err_ns, 0, -1)
   local diags = {}
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local _, _, _, lnums = M.parse(lines)
@@ -154,6 +158,7 @@ local function show_errors(buf, errors)
     local lnum = (type(lnums) == "table" and lnums[e.field]) or (#lines)
     if e.field == "prompt" then for i, l in ipairs(lines) do if l == M.SEPARATOR then lnum = math.min(#lines, i + 1) end end end
     diags[#diags + 1] = { lnum = lnum - 1, col = 0, message = e.message, severity = vim.diagnostic.severity.ERROR, source = "aiswarm" }
+    pcall(vim.api.nvim_buf_set_extmark, buf, err_ns, lnum - 1, 0, { virt_lines = { { { "  " .. require("aiswarm.ui.text").icons().failed .. " " .. e.message, "AISwarmError" } } } })
     first = first or lnum
   end
   vim.diagnostic.set(diag_ns, buf, diags)
@@ -200,6 +205,7 @@ function M.submit(buf)
     return A().err(errors[1].field .. ": " .. errors[1].message)
   end
   vim.diagnostic.reset(diag_ns, buf)
+  vim.api.nvim_buf_clear_namespace(buf, err_ns, 0, -1)
   if not store.capability("atomic_add") and st.mode == "new" then return A().err("task creation requires the bundled aiswarm CLI with atomic_add support") end
   st.submitting = true
   local tmp = vim.fn.tempname()
@@ -267,9 +273,11 @@ function M.open(opts)
     st.draft_id, st.mode, st.task_id, st.expected_revision, st.source = d.draft_id, d.mode or "new", d.task_id, d.expected_revision, d.source
     st.fields = { Title = d.Title, Provider = d.Provider, Isolation = d.Isolation, Dependencies = d.Dependencies, Priority = d.Priority, Timeout = d.Timeout, Id = d.Id }
     prompt_lines = vim.split(d.prompt or "", "\n", { plain = true })
-  elseif not opts.prefill then
+  elseif not opts.prefill and not opts.fresh then
     local drafts = M.drafts()
-    if drafts[1] and not opts.fresh then return M.open(vim.tbl_extend("force", opts, { draft = drafts[1] })) end
+    -- one draft resumes directly; several (or an explicit request) open the chooser
+    if #drafts > 1 or (opts.chooser and #drafts > 0) then return M.choose_draft(drafts, opts) end
+    if drafts[1] then return M.open(vim.tbl_extend("force", opts, { draft = drafts[1] })) end
   end
   local buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, M.render_lines(st.fields, prompt_lines))
@@ -306,16 +314,82 @@ function M.open(opts)
   return buf
 end
 
+--- Header card (SDD-210): the buffer text stays the plain `Key: value` schema; styling is extmarks only.
 function M.render_hints(buf)
   local st = state_of(buf); if not st then return end
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-  local fields = M.parse(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) or {}
+  local T = require("aiswarm.ui.text")
+  local icons = T.icons()
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local fields, _, _, lnums = M.parse(lines)
+  fields, lnums = fields or {}, type(lnums) == "table" and lnums or {}
+  -- field labels and the card divider
+  for i, l in ipairs(lines) do
+    if l == M.SEPARATOR then
+      pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, 0, { end_col = #l, hl_group = "AISwarmBorder" })
+      break
+    end
+    local key = l:match("^(%a+:)")
+    if key and vim.tbl_contains(M.FIELDS, key:sub(1, -2)) then pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, 0, { end_col = #key, hl_group = "AISwarmField" }) end
+  end
+  local function pill(field, chunks)
+    local l = lnums[field]; if not l then return end
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns, l - 1, 0, { virt_text = chunks, virt_text_pos = "eol" })
+  end
+  -- Provider: availability pill
   local prov = fields.Provider or ""
   local probe = registry.valid(prov) and registry.probe(prov) or { available = false }
   local hint = registry.valid(prov) and (probe.available and (prov == "mock" and "simulated execution" or "available") or ("unavailable: " .. tostring(registry.executable(prov)) .. " not on PATH")) or "unknown provider"
-  vim.api.nvim_buf_set_extmark(buf, ns, 1, 0, { virt_text = { { "  " .. hint, probe.available and "AISwarmMuted" or "AISwarmBlocked" } }, virt_text_pos = "eol" })
-  vim.api.nvim_buf_set_extmark(buf, ns, 2, 0, { virt_text = { { "  runs in " .. M.effective_cwd(fields), "AISwarmMuted" } }, virt_text_pos = "eol" })
-  vim.api.nvim_buf_set_extmark(buf, ns, 3, 0, { virt_text = { { "  ids separated by commas; Ctrl-d picks", "AISwarmMuted" } }, virt_text_pos = "eol" })
+  local ok_pill = probe.available and (prov == "mock" and { " simulated ", "AISwarmBadgeDone" } or { " available ", "AISwarmBadgeRunning" }) or { " unavailable ", "AISwarmBadgeAttention" }
+  pill("Provider", { { "  " }, ok_pill, { "  " .. hint, probe.available and "AISwarmMuted" or "AISwarmBlocked" } })
+  -- Isolation: mode pill + effective path
+  local iso = (fields.Isolation and fields.Isolation ~= "") and fields.Isolation or "shared"
+  pill("Isolation", { { "  " }, { " " .. iso .. " ", iso == "worktree" and "AISwarmBadgeRunning" or "AISwarmChipInactive" }, { "  runs in " .. M.effective_cwd(fields), "AISwarmMuted" } })
+  -- Dependencies: per-id state glyphs and an inline cycle check
+  local ids = {}
+  for d in (fields.Dependencies or ""):gmatch("[^,%s]+") do ids[#ids + 1] = d end
+  if #ids == 0 then
+    pill("Dependencies", { { "  ids separated by commas; Ctrl-d picks", "AISwarmMuted" } })
+  else
+    local chunks = { { "  " } }
+    for _, d in ipairs(ids) do
+      local t = store.task(d)
+      chunks[#chunks + 1] = { d .. " " .. (t and (icons[t.state] or "?") or "?") .. " ", t and require("aiswarm.ui.highlights").for_task(t) or "AISwarmAttention" }
+    end
+    local okg, gerr = P.check_dependency_graph(st.task_id or "NEW", ids, store.tasks)
+    if not okg then chunks[#chunks + 1] = { " " .. icons.attention .. " " .. gerr .. " ", "AISwarmBadgeAttention" } end
+    pill("Dependencies", chunks)
+  end
+end
+
+--- Draft chooser (SDD-210): "+ New blank task" first, then every saved draft, newest first.
+function M.draft_items(drafts)
+  local items = { { text = "+ New blank task", fresh = true, preview = { text = "Start a new task with an empty prompt.", ft = "markdown" } } }
+  for _, d in ipairs(drafts) do
+    local first = vim.trim((vim.split(d.prompt or "", "\n", { plain = true })[1] or ""))
+    local title = (d.Title and d.Title ~= "") and d.Title or "untitled"
+    items[#items + 1] = { text = ("%s · %s · %s"):format(title, d.updated_at or "?", first), draft = d, preview = { text = d.prompt or "", ft = "markdown" } }
+  end
+  return items
+end
+
+function M.choose_draft(drafts, opts)
+  local items = M.draft_items(drafts)
+  local function choose(it)
+    if not it then return end
+    if it.fresh then return M.open(vim.tbl_extend("force", opts or {}, { fresh = true, chooser = false })) end
+    return M.open(vim.tbl_extend("force", opts or {}, { draft = it.draft, chooser = false }))
+  end
+  if _G.Snacks and Snacks.picker and Snacks.picker.pick then
+    Snacks.picker.pick({
+      title = "aiswarm drafts", items = items, preview = "preview", format = "text", layout = { preset = "select" },
+      confirm = function(picker, item) picker:close(); vim.schedule(function() choose(item) end) end,
+    })
+  else
+    vim.ui.select(items, { prompt = "resume a draft", format_item = function(it) return it.text end }, choose)
+  end
+  M.stats.choosers = (M.stats.choosers or 0) + 1
+  return nil
 end
 
 function M.toggle_advanced(buf)
@@ -338,26 +412,72 @@ function M.pick_provider(buf)
   vim.ui.select(labels, { prompt = "provider" }, function(_, idx) if idx then set_field(buf, "Provider", items[idx].id) end end)
 end
 
-function M.pick_dependencies(buf)
+--- Write the chosen dependency ids once (sorted); warn when they would form a cycle.
+function M.apply_dependencies(buf, ids)
   local st = state_of(buf)
-  local candidates = {}
-  for _, t in pairs(store.tasks) do if t.id ~= st.task_id then candidates[#candidates + 1] = t end end
-  table.sort(candidates, function(a, b) return a.id < b.id end)
-  if #candidates == 0 then return A().notify("no other tasks to depend on") end
-  local current = {}
+  local seen, list = {}, {}
+  for _, id in ipairs(ids or {}) do if not seen[id] then seen[id] = true; list[#list + 1] = id end end
+  table.sort(list)
+  set_field(buf, "Dependencies", table.concat(list, ", "))
+  local ok, err = P.check_dependency_graph((st and st.task_id) or "NEW", list, store.tasks)
+  if not ok then A().warn("dependencies: " .. err) end
+  return list, ok, err
+end
+
+--- Picker items for the dependency DAG: state, id, title; marks entries that would close a cycle.
+function M.dependency_items(buf)
+  local st = state_of(buf)
+  local T = require("aiswarm.ui.text")
+  local H = require("aiswarm.ui.highlights")
+  local icons = T.icons()
   local fields = M.parse(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) or {}
+  local current = {}
   for d in (fields.Dependencies or ""):gmatch("[^,%s]+") do current[d] = true end
-  local labels = {}
-  for _, t in ipairs(candidates) do labels[#labels + 1] = ("%s %-8s %-10s %s"):format(current[t.id] and "[x]" or "[ ]", t.id, t.state, t.title or "") end
-  vim.ui.select(labels, { prompt = "toggle dependency (select repeatedly)" }, function(_, idx)
-    if not idx then return end
-    local id = candidates[idx].id
-    current[id] = not current[id] or nil
-    local list = {}
-    for d in pairs(current) do list[#list + 1] = d end
-    table.sort(list)
-    set_field(buf, "Dependencies", table.concat(list, ", "))
-  end)
+  local items = {}
+  for _, t in pairs(store.tasks) do
+    if t.id ~= (st and st.task_id) then
+      local cyc = st and st.task_id and not P.check_dependency_graph(st.task_id, { t.id }, store.tasks) or false
+      items[#items + 1] = { id = t.id, task = t, selected = current[t.id] == true, cycle = cyc,
+        text = ("%s %s %s %s"):format(t.id, t.state, t.title or "", cyc and "cycle" or ""), icon = icons[t.state] or "?", hl = H.for_task(t) }
+    end
+  end
+  table.sort(items, function(a, b) return a.id < b.id end)
+  return items
+end
+
+--- Multi-select dependency picker: Tab toggles, Enter writes every selected id at once.
+function M.pick_dependencies(buf)
+  local items = M.dependency_items(buf)
+  if #items == 0 then return A().notify("no other tasks to depend on") end
+  if not (_G.Snacks and Snacks.picker and Snacks.picker.pick) then
+    -- fallback: one toggle per selection
+    local labels = {}
+    for _, it in ipairs(items) do labels[#labels + 1] = ("%s %-8s %-10s %s"):format(it.selected and "[x]" or "[ ]", it.id, it.task.state, it.task.title or "") end
+    return vim.ui.select(labels, { prompt = "toggle dependency" }, function(_, idx)
+      if not idx then return end
+      items[idx].selected = not items[idx].selected
+      local ids = {}
+      for _, it in ipairs(items) do if it.selected then ids[#ids + 1] = it.id end end
+      M.apply_dependencies(buf, ids)
+    end)
+  end
+  local preselected = vim.tbl_filter(function(it) return it.selected end, items)
+  Snacks.picker.pick({
+    title = "dependencies (Tab toggles, Enter confirms)", items = items, layout = { preset = "select" },
+    format = function(it)
+      return { { it.icon .. " ", it.hl }, { ("%-8s "):format(it.id), "AISwarmId" }, { ("%-10s "):format(it.task.state), it.hl }, { it.task.title or "", "AISwarmValue" },
+        it.cycle and { "  would create a cycle", "AISwarmAttention" } or nil }
+    end,
+    on_show = function(picker) if #preselected > 0 and picker.list and picker.list.set_selected then picker.list:set_selected(preselected) end end,
+    confirm = function(picker, item)
+      local sel = picker:selected({ fallback = false })
+      if #sel == 0 and item then sel = { item } end
+      picker:close()
+      local ids = {}
+      for _, it in ipairs(sel) do ids[#ids + 1] = it.id end
+      vim.schedule(function() if vim.api.nvim_buf_is_valid(buf) then M.apply_dependencies(buf, ids) end end)
+    end,
+  })
 end
 
 function M.export(buf)

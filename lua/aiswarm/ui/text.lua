@@ -2,8 +2,8 @@
 local T = {}
 
 T.ICONS = {
-  unicode = { running = "●", queued = "○", blocked = "◌", succeeded = "✓", failed = "✗", cancelled = "⊘", attention = "!", starting = "◔", stale = "?", pin = "📌", collapsed = "▸", expanded = "▾", spinner = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }, sep = "│", bar = "┃", gauge_full = "█", gauge_empty = "░", worktree = "⎇" },
-  ascii   = { running = "*", queued = "o", blocked = ".", succeeded = "+", failed = "x", cancelled = "-", attention = "!", starting = "~", stale = "?", pin = "P", collapsed = ">", expanded = "v", spinner = { "|", "/", "-", "\\" }, sep = "|", bar = "|", gauge_full = "#", gauge_empty = ".", worktree = "@" },
+  unicode = { running = "●", queued = "○", blocked = "◌", succeeded = "✓", failed = "✗", cancelled = "⊘", attention = "!", starting = "◔", stale = "?", pin = "📌", collapsed = "▸", expanded = "▾", spinner = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }, sep = "│", bar = "┃", gauge_full = "█", gauge_empty = "░", worktree = "⎇", paused = "⏸", reconnecting = "…", bullet = "·" },
+  ascii   = { running = "*", queued = "o", blocked = ".", succeeded = "+", failed = "x", cancelled = "-", attention = "!", starting = "~", stale = "?", pin = "P", collapsed = ">", expanded = "v", spinner = { "|", "/", "-", "\\" }, sep = "|", bar = "|", gauge_full = "#", gauge_empty = ".", worktree = "@", paused = "P", reconnecting = "...", bullet = "." },
 }
 function T.icons()
   local cfg = require("aiswarm").config.ui.icons
@@ -189,8 +189,54 @@ end
 --- LAZY_THRESHOLD lines) get highlights only around the viewport, refreshed on scroll, so a render
 --- batch stays bounded regardless of task count.
 ---@param lines { [1]: string, [2]: table }[] list of {text, spans}
+-- ---------------------------------------------------------------- ASCII chrome (SDD-211)
+--- UI chrome glyphs and their ASCII forms. Only these are rewritten: user content (titles,
+--- prompts, output) is shown as written.
+T.ASCII_CHROME = { ["·"] = ".", ["…"] = "...", ["×"] = "x", ["▴"] = "^", ["▾"] = "v", ["▸"] = ">", ["→"] = "->",
+  ["—"] = "-", ["–"] = "-", ["⚠"] = "!", ["📌"] = "P", ["┃"] = "|", ["│"] = "|", ["✓"] = "+", ["✗"] = "x", ["●"] = "*", ["○"] = "o" }
+local CHROME_LEAD = "[\194\226\240]"   -- lead bytes of every glyph above
+
+--- Rewrite chrome glyphs to ASCII and remap byte spans. Returns the line unchanged when none occur.
+function T.asciify_line(l)
+  local text = l[1]
+  if not text:find(CHROME_LEAD) then return l end
+  local out, map, pos, n = {}, {}, 1, 0
+  local glyphs = T.ASCII_CHROME
+  while pos <= #text do
+    local rep_s, len
+    local b = text:byte(pos)
+    if b == 194 or b == 226 or b == 240 then
+      for g, r in pairs(glyphs) do if text:sub(pos, pos + #g - 1) == g then rep_s, len = r, #g; break end end
+    end
+    rep_s, len = rep_s or text:sub(pos, pos), len or 1
+    for k = 0, len - 1 do map[pos + k - 1] = n end
+    out[#out + 1] = rep_s
+    n = n + #rep_s
+    pos = pos + len
+  end
+  map[#text] = n
+  local spans = {}
+  for _, sp in ipairs(l[2] or {}) do
+    spans[#spans + 1] = { map[math.min(sp[1], #text)] or n, map[math.min(sp[2], #text)] or n, sp[3], sp[4] }
+  end
+  local res = { table.concat(out), spans }
+  for k, v in pairs(l) do if type(k) ~= "number" then res[k] = v end end
+  return res
+end
+
+--- A chrome string as displayed: ASCII-rewritten when ui.icons = "ascii".
+function T.chrome(s)
+  if require("aiswarm").config.ui.icons ~= "ascii" then return s end
+  return T.asciify_line({ s, {} })[1]
+end
+
 function T.set_lines(buf, ns, lines, opts)
   if not vim.api.nvim_buf_is_valid(buf) then return end
+  if require("aiswarm").config.ui.icons == "ascii" then
+    local conv = {}
+    for i, l in ipairs(lines) do conv[i] = T.asciify_line(l) end
+    lines = conv
+  end
   local texts = {}
   for i, l in ipairs(lines) do texts[i] = l[1] end
   local was = vim.bo[buf].modifiable

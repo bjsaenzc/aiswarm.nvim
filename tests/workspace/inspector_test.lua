@@ -355,4 +355,79 @@ return {
     for _, m in ipairs(vim.api.nvim_buf_get_extmarks(ws.buf("inspector"), -1, 0, -1, { details = true })) do if m[4].hl_group == "AISwarmAnsiGreen" then green = true end end
     t:ok(green, "SGR green rendered as a highlight")
   end },
+  -- ------------------------------------------------------------ SDD-207
+  { id = "inspector.rich_markdown_report_and_overview_card", tasks = { "SDD-207" }, suites = { "core" }, run = function(t)
+    need_snacks(t)
+    local root, A, fx = fixture_board(t, { name = "rich" })
+    local ws = fx.ws
+    local S = store()
+    local md = table.concat({
+      "# Summary", "Done with **bold claim** and `inline()` code.\27[31m\1", "", "## Files changed", "- `src/b.lua`", "",
+      "```lua", "local x = 1 -- **not bold** in a fence", "```", "", "## Checklist", "- [x] tests pass", "- [ ] docs", "",
+    }, "\n")
+    sb.write(fx.a2.paths.report, md)
+    ws.inspect("T-002", nil, "report")
+    t:wait(3000, function() ui.flush(); return ui.text(ws.buf("inspector")):find("Checklist", 1, true) ~= nil end, "report rendered")
+    local buf = ws.buf("inspector")
+    local text = ui.text(buf)
+    t:ok(not text:find("[\1-\8\27]"), "no control characters reach the buffer")
+    local by_line = {}
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })) do
+      local l = vim.api.nvim_buf_get_lines(buf, m[2], m[2] + 1, false)[1]
+      by_line[#by_line + 1] = { line = l, col = m[3], hl = m[4].hl_group, end_col = m[4].end_col }
+    end
+    local function has(pat, hl, piece)
+      for _, e in ipairs(by_line) do
+        if e.line:find(pat) and e.hl == hl and (not piece or e.line:sub(e.col + 1, e.end_col) == piece) then return true end
+      end
+      return false
+    end
+    t:ok(has("^# Summary", "AISwarmHeader"), "h1 heading"); t:ok(has("^## Files changed", "AISwarmHeader"), "h2 heading")
+    t:ok(has("bold claim", "AISwarmTitle", "**bold claim**"), "bold span"); t:ok(has("inline", "AISwarmId", "`inline()`"), "inline code span")
+    t:ok(has("^```lua", "AISwarmMuted"), "fence delimiter"); t:ok(has("^local x", "AISwarmValue"), "fence body")
+    t:ok(not has("^local x", "AISwarmTitle"), "no bold inside fences")
+    t:ok(has("^%- %[x%] tests pass", "AISwarmDone"), "done checklist"); t:ok(has("^%- %[ %] docs", "AISwarmMuted", "- [ ]"), "open checklist")
+    -- Treesitter markdown only while Report is shown
+    local has_parser = pcall(vim.treesitter.language.add, "markdown")
+    if has_parser then t:ok(vim.treesitter.highlighter.active[buf] ~= nil, "markdown highlighter on Report") end
+    ws.inspect("T-002", nil, "overview"); ui.flush()
+    t:eq(vim.treesitter.highlighter.active[buf], nil, "no markdown highlighter on Overview")
+    -- 1 MiB bound
+    local big = ("x"):rep(99) .. "\n"
+    sb.write(fx.a2.paths.report, big:rep(12000))   -- ~1.2 MiB
+    ws.inspect("T-002", nil, "report"); require("aiswarm.ui.loader").reset(); I().release()
+    t:wait(3000, function() ui.flush(); return vim.api.nvim_buf_line_count(buf) > 1000 end, "big report rendered")
+    local bytes = 0; for _, l in ipairs(ui.lines(buf)) do bytes = bytes + #l + 1 end
+    t:ok(bytes <= I().LIMITS.report_bytes + 4096, "report view bounded by 1 MiB: " .. bytes)
+    -- (b) Overview: bounded, expandable prompt preview
+    local pfile = fx.dir .. "/prompt.md"
+    local plines = {}; for i = 1, 10 do plines[i] = "prompt line " .. i end
+    sb.write(pfile, table.concat(plines, "\n") .. "\n")
+    S.task("T-002").prompt_path = pfile
+    ws.inspect("T-002", nil, "overview")
+    t:wait(3000, function() ui.flush(); return ui.text(buf):find("prompt line 1", 1, true) ~= nil end, "prompt preview")
+    text = ui.text(buf)
+    t:match(text, "prompt line 6"); t:ok(not text:find("prompt line 7", 1, true), "preview bounded to 6 lines"); t:match(text, "4 more lines")
+    local row; for i, r in pairs(I().rows) do if r.expand_prompt then row = i end end
+    ws.focus("inspector"); vim.api.nvim_win_set_cursor(ws.win_of("inspector"), { row, 0 }); ui.keys("<CR>"); ui.flush()
+    t:match(ui.text(buf), "prompt line 10", "Enter expands the prompt in place")
+    t:match(ui.text(buf), "Cost%s+unknown", "existing Overview labels preserved")
+    -- legal actions footer matches actions.list for queued / running / failed
+    local actions = require("aiswarm.ui.actions")
+    local function expected(id)
+      local out = {}
+      for _, it in ipairs(actions.list(actions.target(id))) do if it.legal and it.key then out[#out + 1] = it.name end end
+      return out
+    end
+    for _, case in ipairs({ { "T-001", "running" }, { "T-002", "failed" } }) do
+      local tk = S.task(case[1]); tk.state = case[2]
+      ws.inspect(case[1], nil, "overview"); ui.flush()
+      t:eq(I().last_actions, expected(case[1]), "actions for " .. case[2])
+    end
+    t:ok(vim.tbl_contains(I().last_actions, "retry") and not vim.tbl_contains(I().last_actions, "cancel"), "failed: retry, no cancel")
+    local q = S.task("T-001"); q.state = "queued"; ws.inspect("T-001", nil, "overview"); ui.flush()
+    t:eq(I().last_actions, expected("T-001"))
+    t:ok(vim.tbl_contains(I().last_actions, "edit") and not vim.tbl_contains(I().last_actions, "retry"), "queued: edit, no retry")
+    t:match(ui.text(buf), "%[e%] Edit queued task")
+  end },
 }

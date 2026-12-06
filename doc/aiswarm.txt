@@ -57,18 +57,24 @@ Task ids complete from the cached store. Actions that need a v3 board report
 ==============================================================================
 WORKSPACE KEYS                                                   *aiswarm-keys*
 
-Any pane: Tab / S-Tab cycle panes, q close, ? action menu, n new task,
-P toggle dispatch pause, Ctrl-r reconcile, p pin the inspector, S start the
-scheduler when stopped.
+Any pane: Tab / S-Tab cycle panes, M-1 / M-2 / M-3 focus Tasks / Inspector /
+Activity, q close, ? action palette (Navigation, Execution Control,
+Workspace; Enter or the keycap runs a legal action), n new task, P toggle
+dispatch pause, Ctrl-r reconcile, p pin the inspector, S start the scheduler
+when stopped.
 
 Tasks: j/k move, Enter inspect (or toggle a group header), t Output, R Report,
 g attach tmux (explicit), e edit queued, x cancel (confirmation names the
-attempt), r retry, y copy id, / filter, Esc clear filter, 1-5 group filters,
-za/zc/zo collapse. Inspector: [ ] or H L tabs (Overview, Activity, Output,
-Report, Files, Attempts), f pause/resume view following, G end, s
-stdout/stderr, w wrap, o full transcript, Enter open file/select attempt,
-d diff, Backspace/Esc back to tasks. Activity: f, G, / filter
-(text, task:ID, provider:NAME, kind:K, level:L), v verbose, Enter inspect.
+attempt), r retry, y copy id, / filter, Esc clear filter, 1-5 filter chips
+(All, Running, Queued, Attention, Finished), ]a / [a next/previous attention
+task, za/zc/zo collapse. Inspector: [ ] or H L tabs (Overview, Activity,
+Output, Report, Files, Attempts), f pause/resume view following, G end, s
+stdout/stderr, w wrap, o full transcript, Enter open file/select attempt/
+expand the prompt, d diff, Output: / search, n N matches, c colour (first
+Esc clears the search); Activity tab: a attempt/all attempts;
+Backspace/Esc back to tasks. Activity: f, G, / filter (text, task:ID,
+attempt:ID, provider:NAME, kind:K, level:L), p pin scope, a attempt/all
+attempts, v verbose, Enter inspect, ]a / [a attention.
 
 Layouts follow the interior size: wide (≥110×28) list + inspector + tray,
 medium list + inspector (Activity as a tab), narrow one pane at a time,

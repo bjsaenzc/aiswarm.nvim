@@ -8,7 +8,7 @@ local H = require("aiswarm.ui.highlights")
 local R = require("aiswarm.ui.render")
 local loader = require("aiswarm.ui.loader")
 local ns = vim.api.nvim_create_namespace("aiswarm-inspector")
-M.LIMITS = { output_lines = 10000, output_bytes = 2 * 1024 * 1024, report_bytes = 1024 * 1024 }
+M.LIMITS = { output_lines = 10000, output_bytes = 2 * 1024 * 1024, report_bytes = 1024 * 1024, cache_entries = 64, cache_bytes = 16 * 1024 * 1024 }
 M.TABS = { "overview", "activity", "output", "report", "files", "attempts" }
 M.rows = {}
 
@@ -30,9 +30,50 @@ local function key_for(kind, task_id, attempt_id) return kind .. ":" .. tostring
 --- Start (or reuse) an async load for the current selection's artifact. Renders on completion.
 --- A reload keeps the previous content visible until the new read lands (stale-while-revalidate),
 --- so a paused view never collapses to a placeholder and never moves the cursor.
+-- ---------------------------------------------------------------- bounded artifact cache (SDD-212)
+M._touch, M._clock = {}, 0
+local function touch(key) M._clock = M._clock + 1; M._touch[key] = M._clock end
+local function entry_bytes(e)
+  if e.bytes then return e.bytes end
+  if e.text then return #e.text end
+  local n = 0
+  for _, l in ipairs(e.lines or {}) do n = n + #l + 1 end
+  return n
+end
+
+--- Evict least-recently-used artifacts beyond LIMITS.cache_entries / cache_bytes. Entries of the
+--- current target (and the rendered view) are never evicted, so a suspended view resumes intact.
+function M.enforce_bounds()
+  local keys, bytes = {}, 0
+  for k, e in pairs(M.loaded) do keys[#keys + 1] = k; bytes = bytes + entry_bytes(e) end
+  if #keys <= M.LIMITS.cache_entries and bytes <= M.LIMITS.cache_bytes then return 0 end
+  local protect = {}
+  local t1, a1 = V.target()
+  protect[":" .. tostring(t1) .. ":" .. tostring(a1)] = true
+  if M.current and M.current.task_id then protect[":" .. tostring(M.current.task_id) .. ":" .. tostring(M.current.attempt_id)] = true end
+  local function protected(k)
+    for suffix in pairs(protect) do if k:sub(-#suffix) == suffix then return true end end
+    return false
+  end
+  table.sort(keys, function(a, b) return (M._touch[a] or 0) < (M._touch[b] or 0) end)
+  local evicted, count = 0, #keys
+  for _, k in ipairs(keys) do
+    if count <= M.LIMITS.cache_entries and bytes <= M.LIMITS.cache_bytes then break end
+    if not protected(k) then
+      bytes = bytes - entry_bytes(M.loaded[k])
+      M.loaded[k], M._touch[k], M.sizes[k] = nil, nil, nil
+      count, evicted = count - 1, evicted + 1
+    end
+  end
+  M.stats.evicted = (M.stats.evicted or 0) + evicted
+  return evicted
+end
+M.stats = M.stats or {}
+
 function M.load(kind, path, opts)
   local task_id, attempt_id = V.target()
   local key = key_for(kind, task_id, attempt_id)
+  touch(key)
   local entry = M.loaded[key]
   if entry and entry.path == path and entry.status ~= "loading" and not entry.revalidate and not opts.refresh then
     local polled = entry.checked_at or entry.loaded_at
@@ -66,6 +107,7 @@ function M.load(kind, path, opts)
       local e = M.loaded[key]
       M.append_delta(e, res.text)
       e.size, e.mtime, e.ino = res.size, res.mtime, res.ino
+      e.bytes = (e.bytes or 0) + #(res.text or "")   -- running total (front trimming makes it an upper bound)
       e.reloading, e.counted, e.loaded_at, e.checked_at, e.token = false, false, now, now, token
       M.sizes[key] = res.size
       R.mark("inspector")
@@ -90,7 +132,10 @@ function M.load(kind, path, opts)
       end
       res.lines = lines; res.text = nil
     end
+    res.bytes = res.text and #res.text or nil
+    if res.lines then local n = 0; for _, l in ipairs(res.lines) do n = n + #l + 1 end; res.bytes = n end
     M.loaded[key] = res
+    M.enforce_bounds()
     R.mark("inspector")
   end)
   return M.loaded[key]
@@ -122,7 +167,7 @@ function M.release()
   M.token = M.token + 1
   R.mark("inspector")
 end
-function M.clear() M.loaded = {}; M.sizes = {}; M.token = M.token + 1 end
+function M.clear() M.loaded = {}; M.sizes = {}; M._touch = {}; M.token = M.token + 1 end
 M.sizes = {}
 
 -- ---------------------------------------------------------------- tab builders
@@ -189,6 +234,7 @@ function M.build_overview(task, attempt, width)
   field(lines, "Priority", task.priority); field(lines, "Timeout", task.timeout and (task.timeout .. "s") or "-")
   field(lines, "Created", task.created_at)
   if attempt then field(lines, "Started", attempt.started_at or "-"); field(lines, "Finished", attempt.finished_at or "-") end
+  M.add_prompt_preview(lines, task, attempt)
   lines[#lines + 1] = { "" }
   local hdr = T.line(); hdr:add("Health", "AISwarmSection"); lines[#lines + 1] = { hdr:build() }
   local function age(iso) local s = iso and T.since_iso(iso); return s and (T.age(s) .. " ago") or "never" end
@@ -216,7 +262,58 @@ function M.build_overview(task, attempt, width)
   field(lines, "Verification", rq == "complete" and "reported by the agent in its report — not independently verified" or "no verification claim available")
   local usage = attempt and attempt.usage
   field(lines, "Cost", usage and usage.cost_usd and ("$%.2f (%s)"):format(usage.cost_usd, usage.provenance or "reported") or (task.cost_usd and ("$%.2f (legacy)"):format(task.cost_usd)) or "unknown (not reported)")
+  M.add_actions_footer(lines, task, attempt, width)
   return lines
+end
+
+M.PROMPT_PREVIEW_LINES = 6
+M.prompt_expanded = {}
+
+--- Prompt section: the first lines of the task prompt (async, bounded), expandable in place.
+function M.add_prompt_preview(lines, task, attempt)
+  local path = (attempt and attempt.config and attempt.config.prompt_path) or task.prompt_path
+  lines[#lines + 1] = { "" }
+  local hdr = T.line(); hdr:add("Prompt", "AISwarmSection"); lines[#lines + 1] = { hdr:build() }
+  if not path then lines[#lines + 1] = { "  (prompt unavailable)", { { 0, 22, "AISwarmMuted" } } }; return end
+  local entry = M.load("prompt", path, { max_bytes = 64 * 1024 })
+  if entry.status == "loading" and not entry.text then lines[#lines + 1] = { "  loading…", { { 0, 12, "AISwarmMuted" } } }; return end
+  if entry.status ~= "content" and not entry.text then lines[#lines + 1] = { "  (prompt unavailable)", { { 0, 22, "AISwarmMuted" } } }; return end
+  local plines = vim.split(entry.text or "", "\n", { plain = true })
+  while #plines > 0 and plines[#plines] == "" do table.remove(plines) end
+  local expanded = M.prompt_expanded[task.id]
+  local shown = expanded and #plines or math.min(#plines, M.PROMPT_PREVIEW_LINES)
+  for i = 1, shown do
+    local s = "  " .. T.sanitize(plines[i])
+    lines[#lines + 1] = { s, { { 0, #s, "AISwarmValue" } } }
+  end
+  if #plines > M.PROMPT_PREVIEW_LINES then
+    local s = expanded and "  ▴ collapse · Enter" or ("  … %d more lines · Enter to expand"):format(#plines - shown)
+    if T.icons().running == "*" then s = s:gsub("▴", "^"):gsub("…", "...") end
+    lines[#lines + 1] = { s, { { 0, #s, "AISwarmHint" } } }
+    M.rows[#lines] = { expand_prompt = task.id }
+  end
+end
+
+--- Actions footer: the legal actions for this task as keycap chips (illegal ones are omitted).
+function M.add_actions_footer(lines, task, attempt, width)
+  local actions = require("aiswarm.ui.actions")
+  local list = actions.list(actions.target(task.id, attempt and attempt.attempt_id))
+  lines[#lines + 1] = { "" }
+  local hdr = T.line(); hdr:add("Actions", "AISwarmSection"); lines[#lines + 1] = { hdr:build() }
+  local row = T.line():add("  ")
+  local legal = {}
+  for _, it in ipairs(list) do
+    if it.legal and it.key then
+      legal[#legal + 1] = it.name
+      local chip_w = T.width("[" .. it.key .. "] " .. it.label) + 2
+      if row:width() + chip_w > math.max(30, (width or 80) - 2) and row:width() > 2 then
+        lines[#lines + 1] = { row:build() }; row = T.line():add("  ")
+      end
+      row:add("[" .. it.key .. "]", "AISwarmKey"):add(" " .. it.label, "AISwarmValue"):add("  ")
+    end
+  end
+  lines[#lines + 1] = { row:build() }
+  M.last_actions = legal
 end
 
 --- True when the Activity tab shows the combined all-agents feed (medium layout, SDD-209).
@@ -322,6 +419,65 @@ local function report_label(status)
   return status or "unknown", "AISwarmMuted"
 end
 
+-- ---------------------------------------------------------------- markdown (SDD-207)
+--- Deterministic Markdown styling as byte spans, so reports read well without a Treesitter parser.
+--- Lines are sanitized first; spans never cover control characters.
+function M.format_markdown(text)
+  local out, in_fence = {}, false
+  for _, raw in ipairs(vim.split(text or "", "\n", { plain = true })) do
+    local s = T.sanitize(raw)
+    local spans = {}
+    local fence = s:match("^%s*```") or s:match("^%s*~~~")
+    if fence then
+      spans[1] = { 0, #s, "AISwarmMuted" }
+      in_fence = not in_fence
+    elseif in_fence then
+      spans[1] = { 0, #s, "AISwarmValue" }
+    else
+      local hashes = s:match("^(#+)%s")
+      if hashes and #hashes <= 6 then
+        spans[1] = { 0, #s, #hashes <= 2 and "AISwarmHeader" or "AISwarmSection" }
+      else
+        local done = s:match("^(%s*[-*+] %[[xX]%])")
+        local todo = not done and s:match("^(%s*[-*+] %[ %])")
+        if done then spans[#spans + 1] = { 0, #s, "AISwarmDone" }
+        elseif todo then spans[#spans + 1] = { 0, #todo, "AISwarmMuted" } end
+        -- inline code and bold (non-overlapping scans; later spans draw on top)
+        local from = 1
+        while true do
+          local a, b = s:find("%*%*[^*]+%*%*", from)
+          if not a then break end
+          spans[#spans + 1] = { a - 1, b, "AISwarmTitle" }; from = b + 1
+        end
+        from = 1
+        while true do
+          local a, b = s:find("`[^`]+`", from)
+          if not a then break end
+          spans[#spans + 1] = { a - 1, b, "AISwarmId" }; from = b + 1
+        end
+      end
+    end
+    out[#out + 1] = { s, spans }
+  end
+  return out
+end
+
+--- Treesitter markdown highlighting only while the Report tab is shown (never leaks to other tabs),
+--- plus render-markdown.nvim when installed (optional; no hard dependency).
+function M.sync_markdown(buf, win, tab)
+  local want = tab == "report"
+  if want == (M._md_buf == buf) then return end
+  if want then
+    M._md_buf = buf
+    if pcall(vim.treesitter.language.add, "markdown") then M._md_ts = pcall(vim.treesitter.start, buf, "markdown") end
+    if vim.fn.exists(":RenderMarkdown") == 2 then pcall(vim.api.nvim_buf_call, buf, function() vim.cmd("silent! RenderMarkdown buf_enable") end) end
+  else
+    M._md_buf = nil
+    if M._md_ts then pcall(vim.treesitter.stop, buf); M._md_ts = false end
+    if vim.fn.exists(":RenderMarkdown") == 2 then pcall(vim.api.nvim_buf_call, buf, function() vim.cmd("silent! RenderMarkdown buf_disable") end) end
+  end
+end
+
 function M.build_report(task, attempt, paths, width)
   local entry = M.load("report", paths.report, { max_bytes = M.LIMITS.report_bytes, live = task.state == "running", live_ms = 5000 })
   local lines = {}
@@ -335,10 +491,7 @@ function M.build_report(task, attempt, paths, width)
   elseif entry.status == "empty" then lines[#lines + 1] = { "  (empty report file)", { { 0, 20, "AISwarmMuted" } } }
   elseif entry.status == "error" then lines[#lines + 1] = { "  read failed: " .. tostring(entry.error), { { 0, 60, "AISwarmFailed" } } }
   else
-    for _, ln in ipairs(vim.split(entry.text or "", "\n", { plain = true })) do
-      local s = T.sanitize(ln)
-      lines[#lines + 1] = { s, s:match("^#") and { { 0, #s, "AISwarmSection" } } or {} }
-    end
+    for _, l2 in ipairs(M.format_markdown(entry.text or "")) do lines[#lines + 1] = l2 end
   end
   return lines
 end
@@ -469,6 +622,7 @@ function M.render()
   end
   M._setting = false
   M.install_scroll_watch(buf)
+  M.sync_markdown(buf, win, task and tab or nil)
   W.update_chrome()
 end
 
@@ -581,6 +735,10 @@ function M.enter()
   local row = vim.api.nvim_win_get_cursor(win)[1]
   local entry = M.rows[row]
   if not entry then return end
+  if entry.expand_prompt then
+    M.prompt_expanded[entry.expand_prompt] = not M.prompt_expanded[entry.expand_prompt]
+    R.mark("inspector"); return
+  end
   if entry.feed then
     if entry.task_id and store.task(entry.task_id) then ws().inspect(entry.task_id, entry.attempt_id, "activity") end
     return

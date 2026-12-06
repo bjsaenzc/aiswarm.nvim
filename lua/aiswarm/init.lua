@@ -88,10 +88,11 @@ function M.statusline()
   if store.connection.state == "offline" or store.connection.state == "incompatible" then return "aiswarm: " .. store.connection.state end
   local c = store.counts()
   if c.all == 0 then return "" end
+  local icons = require("aiswarm.ui.text").icons()
   local parts = {}
-  if store.scheduler.paused then parts[#parts + 1] = "⏸" end
-  if store.connection.state == "reconnecting" then parts[#parts + 1] = "…" end
-  parts[#parts + 1] = ("R:%d A:%d ✓%d ✗%d"):format(c.queued, c.running, c.states.succeeded or 0, (c.states.failed or 0) + (c.states.cancelled or 0))
+  if store.scheduler.paused then parts[#parts + 1] = icons.paused end
+  if store.connection.state == "reconnecting" then parts[#parts + 1] = icons.reconnecting end
+  parts[#parts + 1] = ("R:%d A:%d %s%d %s%d"):format(c.queued, c.running, icons.succeeded, c.states.succeeded or 0, icons.failed, (c.states.failed or 0) + (c.states.cancelled or 0))
   if c.unacknowledged > 0 then parts[#parts + 1] = "!" .. c.unacknowledged end
   return table.concat(parts, " ")
 end

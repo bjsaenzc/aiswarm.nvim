@@ -610,4 +610,177 @@ return {
     t:eq(Vs.target(), "T-002"); t:eq(Vs.feed.medium_combined, false)
     t:ok(not ui.text(ws.buf("inspector")):find("Combined", 1, true), "task-scoped activity after Enter")
   end },
+  -- ------------------------------------------------------------ SDD-211
+  { id = "actions.palette_ascii_and_key_contract", tasks = { "SDD-211" }, suites = { "core" }, run = function(t)
+    need_snacks(t); ui.screen(140, 45)
+    local root, A = ui.board_with_tasks(t, 2, { name = "pal" })
+    A.refresh = function(cb) if cb then cb(nil, "fixture-backed") end end
+    local ws = ui.open(t)
+    local S = store()
+    local actions = require("aiswarm.ui.actions")
+    -- (a) palette: three categories, legal vs disabled with reasons, per state
+    local function palette_for(id, state)
+      S.task(id).state = state; S._cache = {}
+      actions.menu(actions.target(id))
+      local p = actions.last_palette
+      return table.concat(vim.tbl_map(function(l) return l[1] end, p.lines), "\n"), p
+    end
+    local text, p = palette_for("T-001", "queued")
+    t:match(text, "T%-001 · queued"); t:match(text, " Navigation"); t:match(text, " Execution Control"); t:match(text, " Workspace")
+    t:match(text, "%[e%]%s+Edit queued task\n"); t:match(text, "Retry  %(only finished tasks can be retried%)")
+    local illegal_hl = false
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(p.buf, -1, 0, -1, { details = true })) do if m[4].hl_group == "AISwarmHint" then illegal_hl = true end end
+    t:ok(illegal_hl, "disabled reasons styled as hints")
+    t:eq(p.rows[vim.api.nvim_win_get_cursor(p.win.win)[1]].legal, true, "cursor starts on a legal action")
+    ui.keys("q"); t:ok(not p.win:valid(), "q closes without acting")
+    text = palette_for("T-001", "running")
+    t:match(text, "T%-001 · running"); t:match(text, "Edit queued task  %(only queued tasks can be edited%)"); t:ok(text:find("%[x%]%s+Cancel\n"), "cancel legal while running")
+    ui.keys("<Esc>")
+    text = palette_for("T-001", "failed")
+    t:ok(text:find("%[r%]%s+Retry\n"), "retry legal when failed"); t:match(text, "Cancel  %(T%-001 is already failed%)")
+    -- keycap runs directly (y copies the id); illegal keycap warns and does nothing
+    ui.keys("y"); vim.wait(50)
+    t:ok(not actions.last_palette.win:valid(), "palette closed"); t:eq(vim.fn.getreg('"'), "T-001", "keycap ran copy_id")
+    palette_for("T-001", "failed")
+    local seen = pl.capture_notify(function() ui.keys("x"); vim.wait(50) end)
+    t:match(seen[1].msg, "already failed")
+    -- Enter on a row runs it
+    palette_for("T-002", "queued")
+    local pal = actions.last_palette
+    for row, it in pairs(pal.rows) do if it.name == "output" then vim.api.nvim_win_set_cursor(pal.win.win, { row, 0 }) end end
+    ui.keys("<CR>"); vim.wait(50); ui.flush()
+    t:eq(select(3, V().target()), "output", "Enter ran the highlighted action"); t:eq(V().target(), "T-002")
+    -- (b) icons = "ascii": no non-ASCII bytes in panes, winbars, title, footer, statusline, toasts
+    A.config.ui.icons = "ascii"; t:defer(function() A.config.ui.icons = "unicode" end)
+    S.task("T-001").state = "succeeded"; S.task("T-002").state = "queued"; S._cache = {}
+    ws.inspect("T-001", nil, "overview"); ws.render_all(); ui.flush()
+    local function ascii(label, str) t:ok(not tostring(str):find("[\128-\255]"), label .. " is ASCII: " .. tostring(str)) end
+    for _, name in ipairs({ "tasks", "inspector", "activity" }) do
+      ascii(name .. " pane", ui.text(ws.buf(name)))
+      local w = ws.win_of(name); if w then ascii(name .. " winbar", vim.wo[w].winbar) end
+    end
+    ascii("title", ws.layout.root.opts.title); ascii("footer", ws.layout.root.opts.footer)
+    S.scheduler.paused = true; S.set_connection({ state = "reconnecting" }); S._cache = {}
+    ascii("statusline", A.statusline()); t:match(A.statusline(), "^P %.%.%. R:")
+    S.scheduler.paused = false; S.set_connection({ state = "live" })
+    local N = require("aiswarm.notify")
+    N.WINDOW_MS = 10
+    local toasts = pl.capture_notify(function()
+      N.on_task({ id = "T-009", state = "failed", outcome = { reason = "exit 1", finished_at = "a" } }, nil)
+      N.on_task({ id = "T-010", state = "succeeded", outcome = { finished_at = "b" } }, nil)
+      vim.wait(100)
+    end)
+    t:ok(#toasts >= 1); for _, m in ipairs(toasts) do ascii("toast", m.msg) end
+    t:match(toasts[1].msg, "x T%-009 exit 1"); t:match(toasts[1].msg, "%+ T%-010")
+    A.config.ui.icons = "unicode"
+    -- (c) key contract: every key the footer advertises has a buffer mapping in that pane
+    local ALIAS = { Enter = "<CR>", Tab = "<Tab>", Backspace = "<BS>", BS = "<BS>", Esc = "<Esc>", ["Tab/M-1..3"] = { "<Tab>", "<M-1>", "<M-2>", "<M-3>" },
+      ["[ ]"] = { "[", "]" }, ["n N"] = { "n", "N" } }
+    local function check(pane, variant)
+      local buf = ws.buf(pane)
+      -- split on runs of 3 spaces: "<keys> <label>"
+      for chunk in (variant .. "   "):gmatch("(.-)   ") do
+        chunk = vim.trim(chunk)
+        if chunk ~= "" then
+          local k = chunk:match("^(%[ %])") or chunk:match("^(%]a %[a)") or chunk:match("^(n N)") or chunk:match("^(%S+)")
+          local lhs = ALIAS[k] or (k == "]a [a" and { "]a", "[a" }) or k
+          for _, one in ipairs(type(lhs) == "table" and lhs or { lhs }) do
+            local m = vim.fn.maparg(one, "n", false, true)
+            t:ok(m and m.buffer == 1, ("%s footer advertises %q (from %q) with a handler"):format(pane, one, chunk))
+          end
+        end
+      end
+    end
+    S.task("T-001").state = "failed"; S._cache = {}
+    for _, pane in ipairs({ "tasks", "inspector", "activity" }) do
+      ws.focus(pane); ui.flush()
+      if pane == "inspector" then
+        for _, tab in ipairs({ "overview", "output", "activity" }) do V().set_tab(tab); ws.render_all(); ui.flush(); check(pane, ws.hint_variants()[1]) end
+      else
+        check(pane, ws.hint_variants()[1])
+      end
+    end
+  end },
+  -- ------------------------------------------------------------ SDD-212
+  { id = "lifecycle.debounced_picker_async_results_and_bounded_caches", tasks = { "SDD-212" }, suites = { "core" }, isolated = true, run = function(t)
+    need_snacks(t); ui.screen(140, 45)
+    local root, A = ui.board_with_tasks(t, 4, { name = "bounds" })
+    A.refresh = function(cb) if cb then cb(nil, "fixture-backed") end end
+    local S = store()
+    -- (a) 200 health events in ~500 ms coalesce into a handful of finder runs; cursor stays on its task
+    local P = require("aiswarm.ui.picker")
+    local picker = P.pick()
+    t:defer(function() if not picker.closed then picker:close() end end)
+    t:wait(2000, function() return #picker:items() == 4 end, "picker populated")
+    for i, it in ipairs(picker:items()) do if it.id == "T-003" then picker.list:move(i, true) end end
+    vim.wait(50)
+    t:eq(picker:current().id, "T-003")
+    local finds0 = P.stats.finds
+    for i = 1, 200 do
+      S.emit({ kind = "health", ids = { "T-00" .. (i % 4 + 1) } })
+      if i % 40 == 0 then vim.wait(100) end
+    end
+    vim.wait(900)
+    local runs = P.stats.finds - finds0
+    t:ok(runs >= 1 and runs <= 3, "finder runs for 200 events: " .. runs)
+    t:eq(picker:current().id, "T-003", "cursor preserved on the same task id")
+    picker:close(); vim.wait(50)
+    -- (b) results: zero synchronous fs_stat on the command path; missing files dropped asynchronously
+    local Res = require("aiswarm.ui.results")
+    local sync_stats = 0
+    local orig_stat = vim.uv.fs_stat
+    vim.uv.fs_stat = function(path, cb) if cb == nil then sync_stats = sync_stats + 1 end return orig_stat(path, cb) end
+    local adir = t:tmpdir("reports")
+    local a_ok = { attempt_id = "11111111-0000-4000-8000-000000000001", task_id = "T-001", ordinal = 1, state = "succeeded", report = { status = "complete" }, paths = { report = adir .. "/ok.md" } }
+    local a_gone = { attempt_id = "22222222-0000-4000-8000-000000000002", task_id = "T-002", ordinal = 1, state = "succeeded", report = { status = "complete" }, paths = { report = adir .. "/gone.md" } }
+    sb.write(a_ok.paths.report, "# ok\n")
+    S.attempts[a_ok.attempt_id], S.attempts[a_gone.attempt_id] = a_ok, a_gone; S._cache = {}
+    local rp = Res.pick()
+    vim.uv.fs_stat = orig_stat
+    t:defer(function() if rp and not rp.closed then rp:close() end end)
+    t:eq(sync_stats, 0, "results.pick() opened without synchronous fs_stat")
+    t:wait(2000, function() return (Res.stats.resolved or 0) >= 1 end, "async verification finished")
+    local files = vim.tbl_map(function(it) return it.file end, Res._items)
+    t:ok(vim.tbl_contains(files, a_ok.paths.report) and not vim.tbl_contains(files, a_gone.paths.report), "missing report dropped: " .. vim.inspect(files))
+    rp:close(); vim.wait(50)
+    S.attempts[a_ok.attempt_id], S.attempts[a_gone.attempt_id] = nil, nil; S._cache = {}
+    -- (c) 20 open / suspend / resume / close cycles: no timers left, caches flat
+    local ws = require("aiswarm.ui.workspace")
+    local I = require("aiswarm.ui.inspector")
+    local N = require("aiswarm.notify")
+    local tasks_ui = require("aiswarm.ui.tasks")
+    A.config.ui.motion = true; t:defer(function() A.config.ui.motion = false end)
+    S.task("T-001").state = "running"; S._cache = {}
+    local sizes = {}
+    for cycle = 1, 20 do
+      ws.open({}); ui.flush()
+      S.emit({ kind = "health", ids = { "T-001" } })           -- arms the health redraw timer
+      t:ok(ws.active_timers() >= 1, "timers armed while open (cycle " .. cycle .. ")")
+      for k = 1, 5 do I.loaded[("output:stdout:X-%d-%d:nil"):format(cycle, k)] = { status = "content", lines = { ("y"):rep(100) }, bytes = 101 } end
+      I.enforce_bounds()
+      if cycle % 2 == 0 then ws.suspend(); t:eq(ws.active_timers(), 0, "suspend cancels timers"); ws.open({}); ui.flush() end
+      ws.close(); ui.flush()
+      t:eq(ws.active_timers(), 0, "close leaves zero workspace timers (cycle " .. cycle .. ")")
+      sizes[cycle] = { vim.tbl_count(tasks_ui._rows), vim.tbl_count(I.loaded) }
+    end
+    t:eq(sizes[20][1], sizes[5][1], "tasks._rows flat across cycles")
+    t:ok(sizes[20][2] <= I.LIMITS.cache_entries, "inspector.loaded bounded: " .. sizes[20][2])
+    -- byte bound and protection of the current target while suspended
+    ws.open({}); ui.flush(); ws.inspect("T-001", nil, "output"); ui.flush()
+    local tid, aid = V().target()
+    local keep = ("output:stdout:%s:%s"):format(tid, tostring(aid))
+    I.loaded[keep] = { status = "content", lines = { "current" }, bytes = 8 }
+    ws.suspend()
+    for k = 1, 100 do I.loaded["report:Z-" .. k .. ":nil"] = { status = "content", text = ("z"):rep(1024 * 1024) } end
+    I.enforce_bounds()
+    local total = 0; for _, e in pairs(I.loaded) do total = total + (e.bytes or (e.text and #e.text) or 0) end
+    t:ok(vim.tbl_count(I.loaded) <= I.LIMITS.cache_entries and total <= I.LIMITS.cache_bytes, ("bounded: %d entries, %d bytes"):format(vim.tbl_count(I.loaded), total))
+    t:ok(I.loaded[keep] ~= nil, "current target survives eviction while suspended")
+    ws.open({}); ui.flush(); ws.close()
+    -- notify.seen ring
+    for i = 1, 3000 do N.on_activity({ kind = "input_required", event_id = "ring-" .. i, task_id = "T-001", text = "x" }) end
+    t:eq(N.seen_count(), N.MAX_SEEN, "notify.seen capped")
+    t:eq(N.seen["input:ring-1"], nil, "oldest key evicted"); t:eq(N.seen["input:ring-3000"], true)
+    N.detach(); t:eq(N.timer, nil, "detach cancels the toast timer"); N.attach()
+  end },
 }
