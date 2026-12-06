@@ -5,6 +5,15 @@ R.views = {}
 R.stats = { marks = 0, batches = 0, renders = 0, skipped_hidden = 0, view_ms = {} }
 R.MIN_INTERVAL_MS = 16
 R._dirty, R._scheduled, R._last = {}, false, 0
+R._after, R._flushing = {}, false
+
+--- Defer `fn` to the end of the current flush, once per `key` per batch (e.g. chrome shared by all views).
+--- Outside a flush it runs immediately. Returns true when deferred.
+function R.after(key, fn)
+  if not R._flushing then fn(); return false end
+  R._after[key] = fn
+  return true
+end
 
 ---@param name string
 ---@param view { render: fun(), visible: fun(): boolean }
@@ -30,6 +39,7 @@ function R.flush()
   local dirty = R._dirty
   R._dirty = {}
   local rendered = 0
+  R._flushing = true
   for name in pairs(dirty) do
     local view = R.views[name]
     if view then
@@ -47,10 +57,17 @@ function R.flush()
       end
     end
   end
+  R._flushing = false
+  local after = R._after
+  R._after = {}
+  for _, fn in pairs(after) do
+    local ok, err = pcall(fn)
+    if not ok then R.last_error = tostring(err) end
+  end
   if rendered > 0 or next(dirty) then R.stats.batches = R.stats.batches + 1 end
   R._last = uv.now()
 end
 
-function R.reset() R.views, R._dirty, R._scheduled = {}, {}, false; R.stats = { marks = 0, batches = 0, renders = 0, skipped_hidden = 0, view_ms = {} } end
+function R.reset() R.views, R._dirty, R._scheduled, R._after, R._flushing = {}, {}, false, {}, false; R.stats = { marks = 0, batches = 0, renders = 0, skipped_hidden = 0, view_ms = {} } end
 
 return R

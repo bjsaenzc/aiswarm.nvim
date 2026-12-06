@@ -2,8 +2,8 @@
 local T = {}
 
 T.ICONS = {
-  unicode = { running = "●", queued = "○", blocked = "◌", succeeded = "✓", failed = "✗", cancelled = "⊘", attention = "!", starting = "◔", stale = "?", pin = "📌", collapsed = "▸", expanded = "▾", spinner = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }, sep = "│" },
-  ascii   = { running = "*", queued = "o", blocked = ".", succeeded = "+", failed = "x", cancelled = "-", attention = "!", starting = "~", stale = "?", pin = "P", collapsed = ">", expanded = "v", spinner = { "|", "/", "-", "\\" }, sep = "|" },
+  unicode = { running = "●", queued = "○", blocked = "◌", succeeded = "✓", failed = "✗", cancelled = "⊘", attention = "!", starting = "◔", stale = "?", pin = "📌", collapsed = "▸", expanded = "▾", spinner = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }, sep = "│", bar = "┃", gauge_full = "█", gauge_empty = "░", worktree = "⎇" },
+  ascii   = { running = "*", queued = "o", blocked = ".", succeeded = "+", failed = "x", cancelled = "-", attention = "!", starting = "~", stale = "?", pin = "P", collapsed = ">", expanded = "v", spinner = { "|", "/", "-", "\\" }, sep = "|", bar = "|", gauge_full = "#", gauge_empty = ".", worktree = "@" },
 }
 function T.icons()
   local cfg = require("aiswarm").config.ui.icons
@@ -78,6 +78,28 @@ function T.since_iso(iso)
   return os.time() - ts
 end
 
+--- Escape `%` for Neovim statusline / winbar format strings.
+function T.stl_escape(s)
+  return (tostring(s or ""):gsub("%%", "%%%%"))
+end
+
+--- Render a compact worker capacity gauge (`[██░] 2/3` or `[##.] 2/3`).
+function T.gauge(used, total, cells, icons)
+  icons = icons or T.icons()
+  cells = cells or 3
+  used = math.max(0, tonumber(used) or 0)
+  if type(total) ~= "number" or total <= 0 then
+    return ("[?] %d/?"):format(used)
+  end
+  local ratio = math.min(1, math.max(0, used / total))
+  local filled = math.floor(ratio * cells + 0.5)
+  if used > 0 and filled == 0 then filled = 1 end
+  if used < total and filled >= cells and cells > 1 then filled = cells - 1 end
+  local full = icons.gauge_full or "#"
+  local empty = icons.gauge_empty or "."
+  return ("[%s%s] %d/%d"):format(string.rep(full, filled), string.rep(empty, cells - filled), used, total)
+end
+
 -- ---------------------------------------------------------------- line builder with byte-accurate spans
 local Line = {}
 Line.__index = Line
@@ -102,6 +124,9 @@ local function apply_spans(buf, ns, lines, first, last)
     local l = lines[i]
     for _, sp in ipairs(l[2] or {}) do
       pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, sp[1], { end_col = math.min(sp[2], #l[1]), hl_group = sp[3], strict = false })
+    end
+    if l.line_hl then
+      pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, 0, { end_row = i, end_col = 0, hl_group = l.line_hl, hl_eol = true, priority = 50, strict = false })
     end
     if l.virt then pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, 0, { virt_text = l.virt, virt_text_pos = "right_align", strict = false }) end
   end

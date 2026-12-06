@@ -64,6 +64,7 @@ end
 --- Open the picker. opts.on_select(task_id) overrides the default inspect action.
 function M.pick(opts)
   opts = opts or {}
+  H.ensure()
   if not pcall(require, "snacks") then return A().err("snacks.nvim is required") end
   local unsub
   local picker = Snacks.picker.pick({

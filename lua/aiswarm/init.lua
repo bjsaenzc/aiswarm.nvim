@@ -74,6 +74,7 @@ function M.setup(opts)
     project.close()
   end
   require("aiswarm.notify").attach()
+  require("aiswarm.ui.highlights").ensure()
   M._setup_done = true
   return M
 end

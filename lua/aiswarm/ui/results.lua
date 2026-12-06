@@ -27,6 +27,7 @@ function M.items()
 end
 
 function M.pick()
+  H.ensure()
   if not pcall(require, "snacks") then return A().err("snacks.nvim is required") end
   Snacks.picker.pick({
     title = "aiswarm reports", items = M.items(), preview = "file",

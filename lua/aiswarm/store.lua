@@ -241,6 +241,17 @@ function S.counts()
   S._cache.counts = c
   return c
 end
+--- Aggregate session cost (USD) across known attempts when reported; returns nil if none reported.
+function S.session_cost()
+  if S._cache.session_cost ~= nil then return S._cache.session_cost or nil end
+  local total, any = 0, false
+  for _, a in pairs(S.attempts) do
+    local c = type(a.usage) == "table" and a.usage.cost_usd or nil
+    if type(c) == "number" then total = total + c; any = true end
+  end
+  S._cache.session_cost = any and total or false
+  return any and total or nil
+end
 --- Activity filtered by scope { task_id?, attempt_id?, kinds?: set, min_level?: string, text?: string, show_hidden?: boolean }.
 function S.activity_for(scope)
   scope = scope or {}

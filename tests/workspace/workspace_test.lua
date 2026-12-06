@@ -313,4 +313,164 @@ return {
     t:ok(S.attention["T-001"] and not S.attention["T-001"].acknowledged, "attention persists until viewed")
     local before = S.unacknowledged(); S.acknowledge("T-001"); t:eq(S.unacknowledged(), before - 1, "viewing acknowledges only that task")
   end },
+  -- ------------------------------------------------------------ SDD-202
+  { id = "workspace.sticky_winbars_and_focus_chrome", tasks = { "SDD-202" }, suites = { "core" }, isolated = true, run = function(t)
+    pl.unload()
+    local A = require("aiswarm")
+    local S = store(); S.reset(); local Vs = V(); Vs.reset()
+    require("aiswarm.ui.highlights").ensure()
+    S.apply_snapshot(fx.snapshot(4))
+    Vs.select("T-001", nil, 1)
+    local ws = require("aiswarm.ui.workspace")
+    -- Verify winbar formatting across panes, pinning, and `%` escaping
+    local t1 = S.task("T-001"); t1.title = "100% safe winbar"
+    local wb_tasks = ws.pane_winbar("tasks", 50, true)
+    t:match(wb_tasks, "%[1%] TASKS")
+    t:match(wb_tasks, "AISwarmWinBarActive")
+    Vs.pin()
+    local wb_insp = ws.pane_winbar("inspector", 100, true)
+    t:match(wb_insp, "%[2%] T%-001")
+    t:match(wb_insp, "100%%%% safe")
+    t:match(wb_insp, "AISwarmTabActive")
+    t:match(wb_insp, "%[Overview%]")
+    Vs.pin()
+    -- Wire 3 real Neovim windows into ws.wins to exercise focus contrast + inspector scrolling without Snacks
+    local bufs = {}
+    for _, n in ipairs({ "tasks", "inspector", "activity" }) do
+      bufs[n] = vim.api.nvim_create_buf(false, true)
+      ws.bufs[n] = bufs[n]
+    end
+    local wins = {}
+    for i, n in ipairs({ "tasks", "inspector", "activity" }) do
+      local w = vim.api.nvim_open_win(bufs[n], i == 1, { relative = "editor", row = 1, col = (i - 1) * 32 + 1, width = 30, height = 10, border = "rounded" })
+      wins[n] = w
+      ws.wins[n] = { win = w, buf = bufs[n], valid = function(self) return vim.api.nvim_win_is_valid(self.win) end }
+      t:defer(function() pcall(vim.api.nvim_win_close, w, true) end)
+    end
+    ws.layout = { closed = false, root = { valid = function() return false end, opts = {} } }
+    t:defer(function() ws.layout = nil; ws.wins = {}; ws.bufs = {} end)
+    Vs.focus = "tasks"
+    ws.apply_focus_chrome()
+    t:match(vim.wo[wins.tasks].winhighlight, "FloatBorder:AISwarmBorderActive")
+    t:match(vim.wo[wins.inspector].winhighlight, "FloatBorder:AISwarmBorderDim")
+    t:match(vim.wo[wins.inspector].winbar, "%[2%] T%-001")
+    ws.focus("inspector")
+    t:eq(vim.api.nvim_get_current_win(), wins.inspector)
+    t:match(vim.wo[wins.inspector].winhighlight, "FloatBorder:AISwarmBorderActive")
+    t:match(vim.wo[wins.tasks].winhighlight, "FloatBorder:AISwarmBorderDim")
+    -- Inspector buffer has no 4-line scrolling header: scrolling Output preserves winbar identity & active tab
+    local I = require("aiswarm.ui.inspector")
+    local lines_500 = {}
+    for i = 1, 550 do lines_500[i] = "log line " .. i end
+    local tgt_task, tgt_attempt = Vs.target()
+    local att1 = tgt_attempt and S.attempt(tgt_attempt) or S.current_attempt("T-001")
+    local out_path = I.paths(t1, att1).stdout
+    I.loaded["output:stdout:" .. tostring(tgt_task) .. ":" .. tostring(tgt_attempt)] = { status = "content", path = out_path, lines = lines_500, loaded_at = vim.uv.now() }
+    Vs.set_tab("output")
+    I.render()
+    local first_buf_line = vim.api.nvim_buf_get_lines(bufs.inspector, 0, 1, false)[1]
+    t:match(first_buf_line, "^Output · stdout", "inspector buffer starts directly with Output body, no 4-line header")
+    vim.api.nvim_win_set_cursor(wins.inspector, { 500, 0 })
+    t:match(vim.wo[wins.inspector].winbar, "T%-001")
+    t:match(vim.wo[wins.inspector].winbar, "%[Output%]")
+  end },
+  -- ------------------------------------------------------------ SDD-203
+  { id = "workspace.fleet_telemetry_gauge_and_cost", tasks = { "SDD-203" }, suites = { "core" }, isolated = true, run = function(t)
+    pl.unload()
+    local A = require("aiswarm")
+    local T = require("aiswarm.ui.text")
+    local S = store(); S.reset(); local Vs = V(); Vs.reset()
+    local ws = require("aiswarm.ui.workspace")
+    t:eq(T.gauge(2, 3, 3, T.ICONS.unicode), "[██░] 2/3")
+    t:eq(T.gauge(2, 3, 3, T.ICONS.ascii), "[##.] 2/3")
+    t:eq(T.gauge(1, nil, 3), "[?] 1/?")
+    local snap = fx.snapshot(6)
+    S.apply_snapshot(snap)
+    t:eq(S.session_cost(), nil, "cost is nil when not reported by attempts")
+    snap.attempts[1].usage = { cost_usd = 0.15 }
+    snap.attempts[2].usage = { cost_usd = 0.27 }
+    S.apply_snapshot(snap)
+    t:ok(math.abs((S.session_cost() or 0) - 0.42) < 1e-6, "aggregates reported attempt costs")
+    for _, icon_mode in ipairs({ "unicode", "ascii" }) do
+      A.config.ui.icons = icon_mode
+      for _, dims in ipairs({ { 40, 12 }, { 80, 24 }, { 140, 40 } }) do
+        local L = require("aiswarm.ui.layout")
+        ui.screen(dims[1], dims[2])
+        local iw, ih = L.interior(A.config.ui)
+        ws.dims = { w = iw, h = ih }
+        ws.mode = L.resolve(iw, ih)
+        local budget = math.max(8, iw - 4)
+        local title = ws.format_title(budget)
+        local footer = ws.hints(math.max(8, iw - 6))
+        t:ok(T.width(title) <= budget, ("title fits %dx%d (%s): %s"):format(dims[1], dims[2], icon_mode, title))
+        t:ok(T.width(footer) <= iw - 2, ("footer fits %dx%d (%s): %s"):format(dims[1], dims[2], icon_mode, footer))
+        if icon_mode == "ascii" then
+          t:ok(not title:find("[\128-\255]"), "ascii title has zero non-ASCII bytes: " .. title)
+          for _, pane in ipairs({ "tasks", "inspector", "activity" }) do
+            local wb = ws.pane_winbar(pane, 80, true)
+            t:ok(not wb:find("[\128-\255]"), "ascii winbar (" .. pane .. ") has zero non-ASCII bytes: " .. wb)
+          end
+        end
+      end
+    end
+  end },
+  -- ------------------------------------------------------------ SDD-204
+  { id = "workspace.motion_loop_full_row_cards_and_cache_pruning", tasks = { "SDD-204" }, suites = { "core" }, isolated = true, run = function(t)
+    pl.unload()
+    local A = require("aiswarm")
+    local S = store(); S.reset(); local Vs = V(); Vs.reset()
+    local tasks_ui = require("aiswarm.ui.tasks")
+    local ws = require("aiswarm.ui.workspace")
+    local snap = fx.snapshot(6)
+    snap.attempts[1].config.isolation_info = { mode = "worktree", branch = "feat/auth" }
+    snap.tasks[1].health = { message = "running tests" }
+    S.apply_snapshot(snap)
+    Vs.select("T-001", nil, 1)
+    -- motion = false -> zero timer wakeups
+    A.config.ui.motion = false
+    local buf = vim.api.nvim_create_buf(false, true)
+    ws.bufs.tasks = buf
+    local w = vim.api.nvim_open_win(buf, true, { relative = "editor", row = 1, col = 1, width = 76, height = 20 })
+    ws.wins.tasks = { win = w, buf = buf, valid = function(self) return vim.api.nvim_win_is_valid(self.win) end }
+    ws.layout = { closed = false, root = { valid = function() return false end, opts = {} } }
+    t:defer(function() ws.stop_motion_timer(); pcall(vim.api.nvim_win_close, w, true); ws.layout = nil; ws.wins = {}; ws.bufs = {} end)
+    ws.sync_motion_timer()
+    t:eq(ws.has_motion_timer(), false, "no timer created when motion = false")
+    vim.wait(160)
+    t:eq(ws.stats.motion_ticks, 0)
+    -- motion = true with running tasks -> animates spinner and stops cleanly on close or when running == 0
+    A.config.ui.motion = true
+    ws.sync_motion_timer()
+    t:eq(ws.has_motion_timer(), true, "motion timer started when open + visible + running > 0")
+    t:wait(600, function() return ws.stats.motion_ticks >= 2 end, "spinner ticker fires")
+    local lines0 = tasks_ui.build(S, Vs, { width = 76, motion = true })
+    local T = require("aiswarm.ui.text")
+    T.set_lines(buf, tasks_ui.ns, lines0)
+    local marks = vim.api.nvim_buf_get_extmarks(buf, tasks_ui.ns, 0, -1, { details = true })
+    local found_hl_eol = 0
+    for _, m in ipairs(marks) do
+      if m[4].hl_group == "AISwarmRowSelected" and m[4].hl_eol then found_hl_eol = found_hl_eol + 1 end
+    end
+    t:eq(found_hl_eol, 2, "selected task primary + secondary lines carry AISwarmRowSelected hl_eol extmark")
+    local text = table.concat(vim.tbl_map(function(l) return l[1] end, lines0), "\n")
+    t:match(text, "feat/auth", "worktree branch badge rendered on wide layout")
+    t:match(text, "┃", "left-edge accent bar rendered")
+    -- Removing tasks from store prunes tasks._rows
+    local before_cache = vim.tbl_count(tasks_ui._rows)
+    t:ok(before_cache >= 6)
+    local snap_small = fx.snapshot(2)
+    S.apply_snapshot(snap_small)
+    tasks_ui.build(S, Vs, { width = 76, motion = true })
+    t:eq(vim.tbl_count(tasks_ui._rows), 2, "deleted task ids evicted from tasks._rows")
+    -- Zero running tasks stops motion timer
+    for _, tk in pairs(S.tasks) do tk.state = "succeeded"; tk.display = "Succeeded" end
+    S._cache = {}
+    ws.sync_motion_timer()
+    t:eq(ws.has_motion_timer(), false, "motion timer stops immediately when running == 0")
+    -- Also verify on_close() stops an active motion timer
+    S.tasks["T-001"].state = "running"; S._cache = {}
+    ws.sync_motion_timer(); t:eq(ws.has_motion_timer(), true)
+    ws._released = false; ws.on_close()
+    t:eq(ws.has_motion_timer(), false, "on_close() stops motion timer cleanly")
+  end },
 }

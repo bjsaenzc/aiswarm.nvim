@@ -10,6 +10,7 @@ function V.reset()
   V.feed = { follow = true, unread = 0, pinned = nil, filters = { min_level = "info", show_hidden = false, text = "" } }
   V.output = { follow = true, unread = 0, wrap = false, stream = "stdout", search = nil }
   V.focus = "tasks"
+  V.spinner_frame = 0
   V.version = 0
 end
 V.reset()

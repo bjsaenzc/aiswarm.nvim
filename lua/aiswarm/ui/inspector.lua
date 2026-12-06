@@ -82,28 +82,32 @@ function M.clear() M.loaded = {}; M.sizes = {}; M.token = M.token + 1 end
 M.sizes = {}
 
 -- ---------------------------------------------------------------- tab builders
-local function header(task, attempt, tab)
-  local lines = {}
-  local l = T.line()
-  l:add(task.id .. "  ", "AISwarmId"):add(T.sanitize(task.title or ""), "AISwarmTitle")
-  if V.pinned then l:add("  " .. T.icons().pin .. " pinned", "AISwarmAccent") end
-  lines[#lines + 1] = { l:build() }
-  local l2 = T.line()
-  l2:add(task.provider or "?", "AISwarmProvider")
-  if attempt then l2:add(" · Attempt " .. tostring(attempt.ordinal or "?"), "AISwarmMuted"); if attempt.imported then l2:add(" (imported)", "AISwarmMuted") end end
-  l2:add(" · " .. (task.display or task.state), H.for_task(task))
-  if task.display_detail then l2:add(" · " .. T.sanitize(task.display_detail), "AISwarmMuted") end
-  local dur = attempt and attempt.duration_s or task.duration_s or (task.state == "running" and task.elapsed_s)
-  if dur then l2:add(" · " .. T.duration(dur), "AISwarmMuted") end
-  lines[#lines + 1] = { l2:build() }
-  local tabs = T.line()
-  for _, name in ipairs(M.TABS) do
-    local label = name:sub(1, 1):upper() .. name:sub(2)
-    if name == tab then tabs:add("[" .. label .. "]", "AISwarmAccent") else tabs:add(" " .. label .. " ", "AISwarmMuted") end
+--- Cached file count for the winbar badge (never triggers disk I/O).
+function M.files_count(task, attempt)
+  if not task then return nil end
+  local count = 0
+  local aid = attempt and attempt.attempt_id
+  local entry = M.loaded[key_for("report", task.id, aid)]
+  -- memoized on (task, attempt, report entry, activity seq): chrome refreshes every render batch
+  local memo_key = table.concat({ task.id, tostring(aid), tostring(entry and entry.token), tostring(entry and entry.status), tostring(store.activity.seq) }, "\1")
+  if M._files_memo and M._files_memo.key == memo_key then return M._files_memo.value end
+  if entry and entry.status == "content" then
+    local in_section = false
+    for _, ln in ipairs(vim.split(entry.text or "", "\n", { plain = true })) do
+      if ln:match("^## ") then in_section = ln:match("^## Files changed") ~= nil
+      elseif in_section then
+        local p = vim.trim(ln:gsub("^[%-%*]%s*", ""):gsub("`", ""))
+        if p ~= "" and not p:match("^%(") and not p:match("^none") then count = count + 1 end
+      end
+    end
   end
-  lines[#lines + 1] = { tabs:build() }
-  lines[#lines + 1] = { "" }
-  return lines
+  for _, r in ipairs(store.activity_for({ task_id = task.id, attempt_id = aid, kinds = { artifact = true }, min_level = "debug", show_hidden = true })) do
+    if r.path then count = count + 1 end
+  end
+  local value = count
+  if count == 0 and not entry then value = nil end
+  M._files_memo = { key = memo_key, value = value }
+  return value
 end
 
 local function field(lines, k, v, hl)
@@ -114,6 +118,12 @@ end
 function M.build_overview(task, attempt, width)
   local lines = {}
   local h = task.health or {}
+  -- status line formerly carried by the scrolling buffer header (now the sticky winbar shows identity)
+  local status = { task.display or task.state }
+  if task.display_detail then status[#status + 1] = task.display_detail end
+  local dur = attempt and attempt.duration_s or task.duration_s or (task.state == "running" and task.elapsed_s)
+  if dur then status[#status + 1] = T.duration(dur) end
+  field(lines, "Status", table.concat(status, " · "), H.for_task(task))
   field(lines, "Provider", task.provider)
   if attempt then
     field(lines, "Attempt", ("%s of %d%s"):format(tostring(attempt.ordinal), #(task.attempts or {}) > 0 and #task.attempts or (attempt.ordinal or 1), attempt.imported and " · imported legacy history (earlier retries unknown)" or ""))
@@ -329,7 +339,6 @@ function M.render()
   else
     local attempt = attempt_id and store.attempt(attempt_id) or store.current_attempt(task.id)
     local paths = M.paths(task, attempt)
-    lines = header(task, attempt, tab)
     local body, entry
     if tab == "overview" then body = M.build_overview(task, attempt, width)
     elseif tab == "activity" then body = M.build_activity(task, attempt, width)
@@ -337,9 +346,8 @@ function M.render()
     elseif tab == "report" then body = M.build_report(task, attempt, paths, width)
     elseif tab == "files" then body = M.build_files(task, attempt, paths, width)
     else body = M.build_attempts(task, attempt, width) end
-    for _, l in ipairs(body) do lines[#lines + 1] = l end
-    local prev = M.current
-    M.current = { task_id = task.id, attempt_id = attempt and attempt.attempt_id, tab = tab, entry = entry, header = #header(task, attempt, tab) }
+    lines = body
+    M.current = { task_id = task.id, attempt_id = attempt and attempt.attempt_id, tab = tab, entry = entry, header = 0 }
     -- unread accounting for paused output views: count appended lines once per load
     if tab == "output" and entry and entry.new_lines and not entry.counted then
       entry.counted = true

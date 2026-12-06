@@ -246,6 +246,7 @@ end
 --- Open the composer. opts: { prefill?: string[], edit?: task_id, draft?: draft table, legacy_lines?: string[], source?: {path, line1, line2} }
 function M.open(opts)
   opts = opts or {}
+  require("aiswarm.ui.highlights").ensure()
   if not pcall(require, "snacks") then return A().err("snacks.nvim is required") end
   local root = project.root()
   if not root then return A().err("no board is open; run :AISwarm init or :AISwarm project") end

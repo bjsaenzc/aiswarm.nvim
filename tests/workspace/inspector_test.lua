@@ -114,7 +114,7 @@ return {
     local entry = I().current.entry
     t:ok(#entry.lines <= I().LIMITS.output_lines, "line bound: " .. #entry.lines); t:eq(entry.truncated, true)
     t:ok(vim.api.nvim_buf_line_count(ws.buf("inspector")) <= I().LIMITS.output_lines + 10)
-    t:match(ui.lines(ws.buf("inspector"), 4, 5)[1], "showing the last part")
+    t:match(ui.lines(ws.buf("inspector"), 0, 1)[1], "showing the last part")
     -- scrolling pauses following and counts unread; f and G resume
     ws.focus("inspector"); local iwin = ws.win_of("inspector")
     t:eq(V().output.follow, true)
@@ -130,7 +130,7 @@ return {
     ws.inspect("T-002", nil, "output"); t:wait(3000, function() ui.flush(); return ui.text(ws.buf("inspector")):find("B line 1", 1, true) ~= nil end)
     t:ok(not ui.text(ws.buf("inspector")):find("line 000001", 1, true), "no bytes from the other attempt")
     -- stderr stream toggle and full transcript action
-    ui.keys("s"); ui.flush(); t:match(ui.lines(ws.buf("inspector"), 4, 5)[1], "Output · stderr"); ui.keys("s")
+    ui.keys("s"); ui.flush(); t:match(ui.lines(ws.buf("inspector"), 0, 1)[1], "Output · stderr"); ui.keys("s")
     local actions = require("aiswarm.ui.actions")
     actions.run("transcript", actions.target("T-002"))
     t:eq(vim.api.nvim_buf_get_name(0), fx.a2.paths.stdout, "full transcript opens the exact artifact"); t:eq(ws.is_open(), false)

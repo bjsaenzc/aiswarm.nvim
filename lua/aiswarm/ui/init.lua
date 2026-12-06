@@ -4,6 +4,7 @@ local function A() return require("aiswarm") end
 local function legacy() return require("aiswarm.legacy.ui") end
 local function ws() return require("aiswarm.ui.workspace") end
 local function actions() return require("aiswarm.ui.actions") end
+local function ensure_hl() require("aiswarm.ui.highlights").ensure() end
 
 function M.unavailable(action, needs)
   A().warn(("%s is not available yet: %s"):format(action, needs))
@@ -11,17 +12,20 @@ function M.unavailable(action, needs)
 end
 
 function M.open(opts)
+  ensure_hl()
   if ws().available() then return ws().open(opts) end
   return legacy().dashboard()
 end
-function M.pick()         return require("aiswarm.ui.picker").pick() end
-function M.results()      return require("aiswarm.ui.results").pick() end
+function M.pick()         ensure_hl(); return require("aiswarm.ui.picker").pick() end
+function M.results()      ensure_hl(); return require("aiswarm.ui.results").pick() end
 function M.new(prefill, opts)
+  ensure_hl()
   opts = opts or {}
   if prefill and opts.legacy then return require("aiswarm.ui.composer").open({ legacy_lines = prefill, source = opts.source }) end
   return require("aiswarm.ui.composer").open({ prefill = prefill, source = opts.source, fresh = opts.fresh })
 end
 function M.activity()
+  ensure_hl()
   if not ws().is_open() then ws().open({}) end
   if ws().mode == "medium" then ws().inspect(require("aiswarm.view_state").selected.task_id, nil, "activity") else ws().focus("activity") end
 end
