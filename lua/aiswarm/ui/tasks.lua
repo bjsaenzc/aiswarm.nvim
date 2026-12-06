@@ -22,6 +22,17 @@ local function state_icon(t, icons, motion, spinner_frame)
   return icons[t.state] or "?"
 end
 
+--- Attention sub-badge (SDD-205): why this task sits in ATTENTION.
+M.BADGES = {
+  input_required = { "[INPUT]", "AISwarmBadgeAttention" }, stale = { "[STALE]", "AISwarmStale" },
+  orphaned = { "[ORPHAN]", "AISwarmFailed" }, failed = { "[FAILED]", "AISwarmFailed" },
+}
+local function attention_badge(t, store)
+  if store.group_of(t) ~= "attention" then return nil end
+  local reason = store.attention_reason(t)
+  return reason and M.BADGES[reason]
+end
+
 local function accent_bar(t, icons)
   local bar = icons.bar or "|"
   if t.state == "failed" or (t.state == "running" and t.health and t.health.input_required) then
@@ -106,7 +117,7 @@ local function row_signature(t, store, selected, width, compact, motion, spinner
   return table.concat({ tostring(t.revision), t.state, t.display or "", t.display_detail or "", tostring(h.message), tostring(h.phase), tostring(h.output_at), tostring(h.activity_at),
     tostring(h.stale), tostring(h.quiet), tostring(h.input_required ~= nil), tostring(selected), tostring(width), tostring(compact), tostring(att and att.acknowledged), tostring(t.outcome and t.outcome.finished_at),
     tostring(t.blockers and t.blockers[1] and t.blockers[1].text), tostring(t.title), tostring(t.elapsed_s and math.floor(t.elapsed_s / 5)),
-    tostring(iso and iso.mode), tostring(iso and iso.branch), spin }, "\1")
+    tostring(iso and iso.mode), tostring(iso and iso.branch), spin, tostring(t.outcome and t.outcome.reason) }, "\1")
 end
 
 --- Build lines and a row map for the visible width. Returns lines, rowmap, visible_ids.
@@ -175,6 +186,8 @@ function M.build(store, V, opts)
           local state_hl = H.for_task(t)
           detail:add(bar, bar_hl):add("     " .. T.fit(t.display or t.state, 16), state_hl)
           if compact then detail:add(T.fit(t.provider or "", 7) .. " ", "AISwarmProvider") end
+          local badge = attention_badge(t, store)
+          if badge then detail:add(badge[1] .. " ", badge[2]) end
           local iso_tag = ""
           if not compact and iso then
             if iso.mode == "worktree" and iso.branch then
@@ -185,7 +198,7 @@ function M.build(store, V, opts)
           end
           local text = T.sanitize(activity_text(t, store))
           local attn_w = (store.attention[t.id] and not store.attention[t.id].acknowledged) and 2 or 0
-          local text_budget = math.max(4, width - 24 - T.width(iso_tag) - attn_w)
+          local text_budget = math.max(4, width - 24 - T.width(iso_tag) - attn_w - (badge and (T.width(badge[1]) + 1) or 0))
           detail:add(T.truncate(text, text_budget), t.state == "queued" and t.blockers and #t.blockers > 0 and "AISwarmBlocked" or "AISwarmMuted")
           if iso_tag ~= "" then detail:add(iso_tag, iso.mode == "worktree" and "AISwarmAccent" or "AISwarmProvider") end
           if store.attention[t.id] and not store.attention[t.id].acknowledged then detail:add(" " .. icons.attention, "AISwarmAttention") end

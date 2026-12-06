@@ -27,7 +27,13 @@ end
 function M.activity()
   ensure_hl()
   if not ws().is_open() then ws().open({}) end
-  if ws().mode == "medium" then ws().inspect(require("aiswarm.view_state").selected.task_id, nil, "activity") else ws().focus("activity") end
+  if ws().mode == "medium" then
+    -- medium has no activity tray: the inspector's Activity tab shows the combined all-agents feed
+    local V = require("aiswarm.view_state")
+    ws().inspect(V.selected.task_id, nil, "activity")
+    V.feed.medium_combined = true
+    require("aiswarm.ui.render").mark("inspector")
+  else ws().focus("activity") end
 end
 function M.tail(id)       return legacy().tail(id) end
 function M.peek(id)       return legacy().peek(id) end

@@ -57,6 +57,48 @@ function T.sanitize(s)
   return s
 end
 
+T.ANSI_NAMES = { "Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White" }
+
+--- Parse safe SGR colour/bold sequences into highlight spans (SDD-208). Every other control
+--- sequence (OSC, DCS/SOS/PM/APC, charset, non-SGR CSI, C0/C1, DEL) is stripped exactly as
+--- T.sanitize strips it: text between SGR sequences goes through T.sanitize, and the SGR
+--- sequences themselves never reach the buffer. Returns text, spans ({ start, end, hl }).
+function T.parse_sgr(s)
+  if type(s) ~= "string" then return "", {} end
+  local parts, spans, len = {}, {}, 0
+  local fg, bold = nil, false
+  local function emit(seg)
+    local clean = T.sanitize(seg)
+    if clean == "" then return end
+    parts[#parts + 1] = clean
+    if fg then spans[#spans + 1] = { len, len + #clean, fg } end
+    if bold then spans[#spans + 1] = { len, len + #clean, "AISwarmAnsiBold" } end
+    len = len + #clean
+  end
+  local pos = 1
+  while true do
+    local a, b, params = s:find("\27%[([%d;]*)m", pos)
+    if not a then emit(s:sub(pos)); break end
+    emit(s:sub(pos, a - 1))
+    local codes = {}
+    for c in (params .. ";"):gmatch("([^;]*);") do codes[#codes + 1] = tonumber(c) or 0 end
+    local i = 1
+    while i <= #codes do
+      local c = codes[i]
+      if c == 0 then fg, bold = nil, false
+      elseif c == 1 then bold = true
+      elseif c == 22 then bold = false
+      elseif c == 39 then fg = nil
+      elseif c >= 30 and c <= 37 then fg = "AISwarmAnsi" .. T.ANSI_NAMES[c - 29]
+      elseif c >= 90 and c <= 97 then fg = "AISwarmAnsiBright" .. T.ANSI_NAMES[c - 89]
+      elseif c == 38 or c == 48 then i = i + ((codes[i + 1] == 5) and 2 or (codes[i + 1] == 2 and 4 or 0)) end  -- extended colours: skipped
+      i = i + 1
+    end
+    pos = b + 1
+  end
+  return table.concat(parts), spans
+end
+
 --- Relative age text.
 function T.age(seconds)
   if not seconds then return "-" end
@@ -123,7 +165,7 @@ local function apply_spans(buf, ns, lines, first, last)
   for i = math.max(1, first), math.min(#lines, last) do
     local l = lines[i]
     for _, sp in ipairs(l[2] or {}) do
-      pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, sp[1], { end_col = math.min(sp[2], #l[1]), hl_group = sp[3], strict = false })
+      pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, sp[1], { end_col = math.min(sp[2], #l[1]), hl_group = sp[3], priority = sp[4], strict = false })
     end
     if l.line_hl then
       pcall(vim.api.nvim_buf_set_extmark, buf, ns, i - 1, 0, { end_row = i, end_col = 0, hl_group = l.line_hl, hl_eol = true, priority = 50, strict = false })

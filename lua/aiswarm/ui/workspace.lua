@@ -100,6 +100,8 @@ function M.map_keys(name, buf)
     map(buf, "y", function() local t = tg(); if t then actions.run("copy_id", t) end end, "copy id")
     map(buf, "/", function() M.prompt_filter() end, "filter")
     map(buf, "<Esc>", function() if V.filter.text ~= "" then V.set_filter(""); M.render_all() end end, "clear filter")
+    map(buf, "]a", function() M.jump_attention(1) end, "next attention task")
+    map(buf, "[a", function() M.jump_attention(-1) end, "previous attention task")
     map(buf, "za", function() M.toggle_group_at_cursor() end, "toggle group")
     map(buf, "zc", function() M.toggle_group_at_cursor(true) end, "collapse group")
     map(buf, "zo", function() M.toggle_group_at_cursor(false) end, "expand group")
@@ -116,7 +118,24 @@ function M.map_keys(name, buf)
     map(buf, "<CR>", function() I.enter() end, "open item")
     map(buf, "d", function() I.diff_at_cursor() end, "diff file")
     map(buf, "<BS>", function() M.back() end, "back to tasks")
-    map(buf, "<Esc>", function() M.back() end, "back to tasks")
+    map(buf, "<Esc>", function()
+      if I.tab() == "output" and I.clear_search() then return end   -- first Esc clears an active search
+      M.back()
+    end, "clear search / back to tasks")
+    -- Output search and colour (SDD-208); elsewhere the keys keep their native meaning
+    local function native(k) return function() vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(k, true, false, true), "n", false) end end
+    map(buf, "/", function()
+      if I.tab() == "output" then I.prompt_search()
+      elseif I.tab() == "activity" and I.combined() then require("aiswarm.ui.activity").prompt_filter()
+      else native("/")() end
+    end, "search output / filter feed")
+    map(buf, "a", function() if I.tab() == "activity" then I.toggle_attempt_scope() end end, "attempt / all attempts")
+    map(buf, "n", function() if I.tab() == "output" and V.output.search then I.search_next(1) else actions.run("new", nil) end end, "next match / new task")
+    map(buf, "N", function() if I.tab() == "output" and V.output.search then I.search_next(-1) else native("N")() end end, "previous match")
+    map(buf, "c", function()
+      if M.state_kind() == "no_board" then return require("aiswarm.ui.project").init({}) end
+      I.toggle_color()
+    end, "toggle output colour")
     map(buf, "x", function() local t = tg(); if t then actions.run("cancel", t) end end, "cancel")
     map(buf, "r", function() local t = tg(); if t then actions.run("retry", t) end end, "retry")
     map(buf, "g", function() local t = tg(); if t then actions.run("attach", t) end end, "attach")
@@ -130,6 +149,11 @@ function M.map_keys(name, buf)
     map(buf, "G", function() Act.jump_end() end, "end (resume following)")
     map(buf, "<CR>", function() Act.enter() end, "inspect task of entry")
     map(buf, "v", function() Act.toggle_verbose() end, "verbose (heartbeats/raw output)")
+    map(buf, "]a", function() M.jump_attention(1) end, "next attention task")
+    map(buf, "[a", function() M.jump_attention(-1) end, "previous attention task")
+    -- pane-local scope keys (SDD-209): p pins the feed, never the inspector
+    map(buf, "p", function() Act.pin_scope() end, "pin feed to task")
+    map(buf, "a", function() Act.toggle_attempt_scope() end, "attempt / all attempts")
   end
 end
 
@@ -302,7 +326,7 @@ function M.pane_winbar(name, width, active)
     parts[#parts + 1] = wb_seg(T.truncate(text, width - 1, ell), nil, base_hl)
     return table.concat(parts)
   elseif name == "activity" then
-    local scope_label = V.feed.pinned and ("pinned: " .. V.feed.pinned.task_id) or "All agents"
+    local scope_label = require("aiswarm.ui.activity").scope_label()
     local live_label = V.feed.follow and "Live" or ("Paused (" .. tostring(V.feed.unread or 0) .. " unread)")
     local verb_label = "verbose:" .. (V.feed.filters.show_hidden and "on" or "off")
     local text = ("[3] ACTIVITY%s%s%s%s%s%s"):format(dot, scope_label, dot, live_label, dot, verb_label)
@@ -366,7 +390,8 @@ function M.format_title(width)
   local dot = is_ascii and " - " or " · "
   local ell = is_ascii and "..." or "…"
   local name = cur and (cur.root and vim.fs.basename(vim.fs.dirname(cur.root))) or "no board"
-  local gauge = T.gauge(counts.running, tonumber(sched.wip), 3, icons)
+  -- busy workers: every running attempt, including ones escalated into ATTENTION (SDD-205)
+  local gauge = T.gauge(counts.states.running or counts.running, tonumber(sched.wip), 3, icons)
   local sched_full, sched_compact
   if sched.state == "running" then
     sched_full = gauge .. " workers"
@@ -471,15 +496,28 @@ function M.hint_variants()
     local I = require("aiswarm.ui.inspector")
     local full = "[ ] tabs   f pause view   o transcript   x cancel   r retry   p pin   ? actions   q close"
     local medium = "[ ] tabs  f pause  o log  x cancel  r retry  ? actions  q close"
-    if I.tab() == "output" or I.tab() == "activity" then
+    if I.tab() == "output" then
       local f = I.following() and "pause view" or "resume view"
-      full = "[ ] tabs   f " .. f .. "   G end   s stream   w wrap   o transcript   q close"
+      full = "[ ] tabs   f " .. f .. "   / search   n N match   c colour   G end   s stream   w wrap   o transcript   q close"
+      medium = "[ ] tabs  f " .. (I.following() and "pause" or "resume") .. "  / search  c colour  G end  s stream  q close"
+    elseif I.tab() == "activity" then
+      local f = I.following() and "pause view" or "resume view"
+      full = "[ ] tabs   f " .. f .. "   a " .. (I.combined() and "task view" or "attempts") .. "   G end   o transcript   q close"
       medium = "[ ] tabs  f " .. (I.following() and "pause" or "resume") .. "  G end  s stream  w wrap  q close"
     end
     return { back .. full, medium, "[ ] tabs  f pause  o log  x r  BS back  q", "? more  q" }
   elseif focus == "activity" then
     local f = V.feed.follow and "pause view" or "resume view"
-    return { back .. "f " .. f .. "   / filter   p pin   v verbose   Enter inspect   q close", "f " .. (V.feed.follow and "pause" or "resume") .. "  / filter  p pin  v verbose  Enter inspect  q close", "f pause  / filter  BS back  q", "? more  q" }
+    return { back .. "f " .. f .. "   / filter   p pin scope   a attempts   v verbose   Enter inspect   q close", "f " .. (V.feed.follow and "pause" or "resume") .. "  / filter  p pin scope  a attempts  v verbose  Enter  q close", "f pause  / filter  p pin  BS back  q", "? more  q" }
+  end
+  if (store.counts().attention or 0) > 0 then
+    return {
+      (narrow and "" or "Tab/M-1..3 panes   ") .. "]a [a attention   Enter inspect   t output   R report   n new   e edit   x cancel   r retry   / filter   P pause   ? actions   q close",
+      "]a [a attention   Enter inspect   t output   R report   n new   e edit   x cancel   r retry   / filter   P pause   ? actions   q close",
+      "]a attention  Enter inspect  t output  n new  e edit  x cancel  r retry  / filter  ? actions  q close",
+      "]a attn  Enter  t out  n new  x r  ? more  q",
+      "? more  q",
+    }
   end
   return {
     (narrow and "" or "Tab/M-1..3 panes   ") .. "Enter inspect   t output   R report   n new   e edit   x cancel   r retry   / filter   P pause   ? actions   q close",
@@ -540,6 +578,11 @@ function M.open(opts)
   opts = opts or {}
   if not M.available() then return A().err("snacks.nvim is required for the workspace") end
   require("aiswarm.ui.highlights").ensure()
+  if M._suspended and not M.is_open() then
+    M.resume()
+    if opts.task then M.inspect(opts.task, nil, opts.tab) end
+    return M
+  end
   if M.is_open() then
     M.focus(V.focus)
     if opts.task then M.inspect(opts.task, nil, opts.tab) end
@@ -579,9 +622,10 @@ function M.open(opts)
   return M
 end
 
-function M.on_close()
+function M.on_close(opts)
   if M._released then return end
   M._released = true
+  M._suspended = nil
   M.stop_motion_timer()
   -- release only view resources: never the scheduler, workers or the session
   for _, unsub in ipairs(M.subs) do pcall(unsub) end
@@ -590,10 +634,12 @@ function M.on_close()
   if M.aug then pcall(vim.api.nvim_del_augroup_by_id, M.aug); M.aug = nil end
   require("aiswarm.ui.inspector").clear()
   M.layout, M.wins = nil, {}
-  if M.prev_win and vim.api.nvim_win_is_valid(M.prev_win) then pcall(vim.api.nvim_set_current_win, M.prev_win) end
+  if not (opts and opts.keep_focus) and M.prev_win and vim.api.nvim_win_is_valid(M.prev_win) then pcall(vim.api.nvim_set_current_win, M.prev_win) end
 end
 
 function M.close()
+  -- closing a suspended workspace releases what the suspension kept alive
+  if M._suspended and not M.is_open() then return M.on_close({ keep_focus = true }) end
   if not M.is_open() then return end
   local layout = M.layout
   M.layout = nil
@@ -620,6 +666,90 @@ function M.relayout()
   M.render_tasks(); require("aiswarm.ui.inspector").render(); require("aiswarm.ui.activity").render()
   M.focus(focus)
   M.sync_motion_timer()
+end
+
+-- ---------------------------------------------------------------- suspend / resume (SDD-206)
+function M.is_suspended() return M._suspended ~= nil and not M.is_open() end
+
+local function is_workspace_win(win)
+  local buf = vim.api.nvim_win_get_buf(win)
+  for _, b in pairs(M.bufs) do if b == buf then return true end end
+  return false
+end
+
+--- A normal (non-floating, non-workspace) window to open files in; created above the dock if needed.
+local function editing_window()
+  if M.prev_win and vim.api.nvim_win_is_valid(M.prev_win) and not is_workspace_win(M.prev_win)
+    and vim.api.nvim_win_get_config(M.prev_win).relative == "" then return M.prev_win end
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_get_config(win).relative == "" and not is_workspace_win(win) then return win end
+  end
+  vim.cmd("topleft new")
+  return vim.api.nvim_get_current_win()
+end
+
+--- Step aside so a file, diff or transcript can open in an editing window without losing state.
+--- Docked (ui.layout = "editor"): the workspace stays open; focus moves to the editing window.
+--- Floating: the layout is hidden; buffers, subscriptions, view state and the inspector's loaded
+--- artifacts are kept, and :AISwarm (or q on a transient buffer) restores everything in place.
+function M.suspend(opts)
+  opts = opts or {}
+  if not M.is_open() then return false end
+  if A().config.ui.layout == "editor" then
+    local win = editing_window()
+    pcall(vim.api.nvim_set_current_win, win)
+    return true
+  end
+  local snap = { mode = M.mode, focus = V.focus, tab = V.target and select(3, V.target()), views = {} }
+  for _, name in ipairs({ "tasks", "inspector", "activity" }) do
+    local win = M.win_of(name)
+    if win and vim.api.nvim_win_is_valid(win) then
+      snap.views[name] = vim.api.nvim_win_call(win, function() return vim.fn.winsaveview() end)
+    end
+  end
+  M.stop_motion_timer()
+  local layout = M.layout
+  M.layout = nil
+  layout.opts.on_close = function() end
+  pcall(layout.close, layout)
+  M.wins = {}
+  M._suspended = snap
+  local win = editing_window()
+  pcall(vim.api.nvim_set_current_win, win)
+  if not opts.transient then A().notify("Run :AISwarm to return to the workspace") end
+  return true
+end
+
+--- Restore a suspended workspace: same layout mode, focus, tab and scroll; no cache loss.
+function M.resume()
+  local snap = M._suspended
+  if not snap or M.is_open() then return false end
+  M._suspended = nil
+  if vim.api.nvim_win_is_valid(vim.api.nvim_get_current_win()) and not is_workspace_win(vim.api.nvim_get_current_win()) then
+    M.prev_win = vim.api.nvim_get_current_win()
+  end
+  M.stats.resumes = (M.stats.resumes or 0) + 1
+  local w, h = L.interior()
+  M.build(L.resolve(w, h))
+  M.render_tasks(); require("aiswarm.ui.inspector").render(); require("aiswarm.ui.activity").render()
+  for name, view in pairs(snap.views) do
+    local win = M.win_of(name)
+    if win and vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_call, win, function() vim.fn.winrestview(view) end)
+    end
+  end
+  M.focus(snap.focus or "tasks")
+  M.sync_motion_timer()
+  return true
+end
+
+--- Map q on a transient read-only buffer (transcript) to return to the suspended workspace.
+function M.attach_return(buf)
+  vim.keymap.set("n", "q", function()
+    local cur = vim.api.nvim_get_current_buf()
+    if vim.api.nvim_buf_is_valid(cur) then pcall(vim.api.nvim_buf_delete, cur, {}) end
+    if M.is_suspended() then M.resume() elseif not M.is_open() then M.open({}) end
+  end, { buffer = buf, nowait = true, desc = "aiswarm: return to workspace" })
 end
 
 -- ---------------------------------------------------------------- focus and navigation
@@ -690,12 +820,31 @@ end
 
 --- Inspect a task: select it, set the tab and focus the inspector (narrow: navigate in).
 function M.inspect(task_id, attempt_id, tab)
+  V.feed.medium_combined = false   -- inspecting a task shows that task's own activity
   if not M.is_open() then return M.open({ task = task_id, tab = tab }) end
   V.select(task_id, attempt_id)
   if tab then V.set_tab(tab) end
   store.acknowledge(task_id)
   R.mark("tasks"); R.mark("inspector")
   M.focus("inspector")
+end
+
+--- Jump to the next (dir = 1) or previous (dir = -1) task in ATTENTION, wrapping (SDD-205).
+--- Expands a collapsed ATTENTION group; returns the selected task id or nil.
+function M.jump_attention(dir)
+  dir = dir or 1
+  local list = store.grouped(V.filter).groups.attention or {}
+  if #list == 0 then A().notify("no attention tasks"); return nil end
+  local idx
+  for i, t in ipairs(list) do if t.id == V.selected.task_id then idx = i; break end end
+  if idx then idx = ((idx - 1 + dir) % #list) + 1 else idx = dir >= 0 and 1 or #list end
+  local id = list[idx].id
+  if V.collapsed.attention then V.collapsed.attention = false; V.version = V.version + 1 end
+  V.select(id, nil)
+  -- render now so the cursor lands on the row before the next keypress
+  M.render_tasks()
+  R.mark("inspector")
+  return id
 end
 
 function M.prompt_filter()

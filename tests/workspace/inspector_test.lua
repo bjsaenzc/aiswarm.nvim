@@ -214,4 +214,145 @@ return {
     S.apply_control({ event_id = "x3", type = "attempt.started", task = t2b, attempt = a5 }); ui.flush()
     local tid, aid2, tab = V().target(); t:eq(aid2, fx.a2.attempt_id, "pinned historical attempt not overwritten"); t:eq(tab, "report")
   end },
+  -- ------------------------------------------------------------ SDD-206
+  { id = "inspector.non_destructive_suspend_resume_and_row_isolation", tasks = { "SDD-206" }, suites = { "core" }, run = function(t)
+    need_snacks(t)
+    local root, A, fx = fixture_board(t, { name = "susp" })
+    local ws = fx.ws
+    local loader = require("aiswarm.ui.loader")
+    ws.inspect("T-002", nil, "report"); t:wait(3000, function() ui.flush(); return ui.text(ws.buf("inspector")):find("B done", 1, true) ~= nil end)
+    ws.inspect("T-002", nil, "files"); ui.flush()
+    local file_row; for i, r in pairs(I().rows) do if r.file and r.file.path == "src/b.lua" then file_row = i end end
+    t:ok(file_row, "files tab exposes a row for src/b.lua")
+    -- (a) D09: rows never leak into other tabs
+    for _, tab in ipairs({ "attempts", "overview", "activity", "output", "report" }) do
+      ws.inspect("T-002", nil, tab); ui.flush()
+      if tab ~= "attempts" then t:eq(vim.tbl_count(I().rows), 0, "no stale rows on " .. tab) end
+      ws.focus("inspector")
+      pcall(vim.api.nvim_win_set_cursor, ws.win_of("inspector"), { math.min(file_row, vim.api.nvim_buf_line_count(ws.buf("inspector"))), 0 })
+      if tab ~= "attempts" then
+        ui.keys("<CR>"); ui.keys("d")
+        t:ok(ws.is_open() and not ws.is_suspended(), "Enter/d on " .. tab .. " are no-ops")
+        t:eq(vim.api.nvim_get_current_buf(), ws.buf("inspector"), "no file opened from " .. tab)
+      end
+    end
+    -- (b) float: open a file, then :AISwarm restores task, tab, cursor and cache without re-reading
+    ws.inspect("T-002", nil, "files"); ui.flush(); ws.focus("inspector")
+    vim.api.nvim_win_set_cursor(ws.win_of("inspector"), { file_row, 0 })
+    local loaded_before = vim.tbl_count(I().loaded)
+    ui.keys("<CR>")
+    t:eq(ws.is_open(), false, "workspace hidden while the file is edited"); t:eq(ws.is_suspended(), true)
+    t:eq(vim.api.nvim_buf_get_name(0), fx.dir .. "/src/b.lua")
+    local reads_before = loader.stats.reads
+    ws.open({}); ui.flush()
+    t:eq(ws.is_open(), true); t:eq(ws.is_suspended(), false)
+    local task_id, _, tab = V().target()
+    t:eq(task_id, "T-002"); t:eq(tab, "files"); t:eq(ws.focus_name(), "inspector", "focus restored")
+    t:eq(vim.api.nvim_win_get_cursor(ws.win_of("inspector"))[1], file_row, "cursor restored")
+    t:eq(loader.stats.reads, reads_before, "zero re-reads on resume")
+    t:eq(vim.tbl_count(I().loaded), loaded_before, "inspector cache kept")
+    -- transient transcript: read-only, q returns to the workspace
+    local actions = require("aiswarm.ui.actions")
+    actions.run("transcript", actions.target("T-002")); ui.flush()
+    t:eq(ws.is_suspended(), true); t:eq(vim.api.nvim_buf_get_name(0), fx.a2.paths.stdout)
+    t:eq(vim.bo.modifiable, false); t:eq(vim.bo.readonly, true)
+    ui.keys("q"); ui.flush()
+    t:eq(ws.is_open(), true, "q on the transcript resumes the workspace"); t:eq(select(3, V().target()), "files")
+    -- closing while suspended fully releases view resources
+    ui.keys("<CR>"); t:eq(ws.is_suspended(), true)
+    ws.close(); t:eq(ws.is_suspended(), false); t:eq(require("aiswarm.ui.render").views.tasks, nil, "released on close")
+    -- (c) docked: the file opens in an editing window while the workspace stays open
+    A.config.ui.layout = "editor"; t:defer(function() A.config.ui.layout = "float" end)
+    ws = ui.open(t)
+    ws.inspect("T-002", nil, "files"); ui.flush(); ws.focus("inspector")
+    for i, r in pairs(I().rows) do if r.file and r.file.path == "src/b.lua" then file_row = i end end
+    vim.api.nvim_win_set_cursor(ws.win_of("inspector"), { file_row, 0 })
+    ui.keys("<CR>"); ui.flush()
+    t:eq(ws.is_open(), true, "docked workspace stays open")
+    t:eq(vim.api.nvim_buf_get_name(0), fx.dir .. "/src/b.lua")
+    t:eq(vim.api.nvim_win_get_config(0).relative, "", "file opened in a normal editing window")
+  end },
+  -- ------------------------------------------------------------ SDD-208
+  { id = "inspector.incremental_tail_search_and_sgr_colour", tasks = { "SDD-208" }, suites = { "core" }, run = function(t)
+    need_snacks(t)
+    local root, A, fx = fixture_board(t, { name = "tail" })
+    local ws = fx.ws
+    local loader = require("aiswarm.ui.loader")
+    local T = require("aiswarm.ui.text")
+    -- (a) D01: head and tail reads of the same file are cached separately
+    local f = fx.dir .. "/d01.txt"; sb.write(f, "HEAD-0123456789\nmiddle\nTAIL-0123456789\n")
+    local head, tail
+    loader.read(f, { max_bytes = 16 }, function(r) head = r end)
+    t:wait(2000, function() return head ~= nil end)
+    loader.read(f, { max_bytes = 20, tail = true }, function(r) tail = r end)
+    t:wait(2000, function() return tail ~= nil end)
+    t:match(head.text, "^HEAD"); t:match(tail.text, "TAIL"); t:ok(not tail.text:find("HEAD", 1, true), "tail read is not served the head bytes")
+    -- (b) appending 1 KiB to a 1 MiB live transcript reads and splits only the delta
+    local function out_entry() for _, en in pairs(I().loaded) do if en.path == fx.a1.paths.stdout then return en end end end
+    local row = ("x"):rep(99) .. "\n"
+    sb.write(fx.a1.paths.stdout, row:rep(10486))   -- ~1 MiB, 10 486 lines
+    I().LIMITS.output_lines = 20000; t:defer(function() I().LIMITS.output_lines = 10000 end)
+    ws.inspect("T-001", nil, "output")
+    t:wait(5000, function() ui.flush(); local e = out_entry(); return e and e.lines and #e.lines == 10486 end, "1 MiB transcript loaded")
+    local delta_before = loader.stats.delta_bytes or 0
+    local orig_append, append_ms = I().append_delta, nil
+    I().append_delta = function(e, text) local s0 = vim.uv.hrtime(); orig_append(e, text); append_ms = (vim.uv.hrtime() - s0) / 1e6 end
+    t:defer(function() I().append_delta = orig_append end)
+    local fh = io.open(fx.a1.paths.stdout, "a"); fh:write(("y"):rep(1023) .. "\n"); fh:close()
+    local e = out_entry(); e.checked_at = vim.uv.now() - 5000; e.loaded_at = e.checked_at
+    I().render()
+    t:wait(3000, function() ui.flush(); return append_ms ~= nil end, "delta applied")
+    t:eq((loader.stats.delta_bytes or 0) - delta_before, 1024, "only the appended KiB was read")
+    t:ok(append_ms < 4, ("delta split in < 4 ms: %.3f ms"):format(append_ms))
+    t:eq(#out_entry().lines, 10487); t:eq(out_entry().lines[10487], ("y"):rep(1023))
+    -- unchanged file: no read of content, lines kept
+    local unchanged = loader.stats.unchanged or 0
+    e = out_entry(); e.checked_at = vim.uv.now() - 5000
+    I().render(); t:wait(2000, function() return (loader.stats.unchanged or 0) > unchanged and not out_entry().reloading end, "unchanged poll")
+    t:eq(#out_entry().lines, 10487)
+    -- partial last line is joined across deltas
+    fh = io.open(fx.a1.paths.stdout, "a"); fh:write("part-a"); fh:close()
+    e = out_entry(); e.checked_at = vim.uv.now() - 5000
+    I().render()
+    t:wait(2000, function() ui.flush(); return out_entry().lines[10488] == "part-a" end, "partial line appended")
+    fh = io.open(fx.a1.paths.stdout, "a"); fh:write("-part-b\nnext\n"); fh:close()
+    e = out_entry(); e.checked_at = vim.uv.now() - 5000; I().render()
+    t:wait(2000, function() ui.flush(); return out_entry().lines[10489] == "next" end, "partial line completed")
+    t:eq(out_entry().lines[10488], "part-a-part-b", "partial line joined")
+    -- (c) search pauses follow, highlights matches, n/N cycle them, Esc clears
+    sb.write(fx.a2.paths.stdout, "alpha\nneedle one\nbeta\nNEEDLE two\ngamma\nneedle three\n")
+    ws.inspect("T-002", nil, "output"); loader.reset(); I().release()
+    t:wait(3000, function() ui.flush(); return ui.text(ws.buf("inspector")):find("needle three", 1, true) ~= nil end)
+    ws.focus("inspector")
+    local first = I().set_search("needle")
+    t:eq(require("aiswarm.view_state").output.follow, false, "search pauses following")
+    t:eq(#I().search_matches, 3, "case-insensitive literal matches")
+    t:eq(first, 3); t:eq(vim.api.nvim_win_get_cursor(ws.win_of("inspector"))[1], 3)
+    t:match(ui.lines(ws.buf("inspector"), 0, 1)[1], "/needle %[1/3%]")
+    local marks = vim.api.nvim_buf_get_extmarks(ws.buf("inspector"), -1, 0, -1, { details = true })
+    local search_n, inc_n = 0, 0
+    for _, m in ipairs(marks) do if m[4].hl_group == "Search" then search_n = search_n + 1 elseif m[4].hl_group == "IncSearch" then inc_n = inc_n + 1 end end
+    t:eq(search_n, 2); t:eq(inc_n, 1)
+    ui.keys("n"); t:eq(vim.api.nvim_win_get_cursor(ws.win_of("inspector"))[1], 5)
+    ui.keys("n"); t:eq(vim.api.nvim_win_get_cursor(ws.win_of("inspector"))[1], 7)
+    ui.keys("n"); t:eq(vim.api.nvim_win_get_cursor(ws.win_of("inspector"))[1], 3, "n wraps")
+    ui.keys("N"); t:eq(vim.api.nvim_win_get_cursor(ws.win_of("inspector"))[1], 7, "N wraps backwards")
+    ui.keys("<Esc>"); ui.flush()
+    t:eq(require("aiswarm.view_state").output.search, nil, "Esc clears the search"); t:eq(ws.focus_name(), "inspector", "first Esc does not leave the pane")
+    -- (d) c renders SGR colours while still stripping OSC / cursor movement
+    local text, spans = T.parse_sgr("\27[1;31mred\27[0m plain \27]0;evil title\7\27[2J\27[10;5Hdone\27[92m!")
+    t:eq(text, "red plain done!")
+    t:eq(spans[1][3], "AISwarmAnsiRed"); t:eq(spans[2][3], "AISwarmAnsiBold"); t:eq(spans[#spans][3], "AISwarmAnsiBrightGreen")
+    t:eq(T.parse_sgr("a\27[38;5;196mb\27[0m\1\127c"), T.sanitize("ab\1\127c"), "extended colours skipped; C0/DEL stripped like sanitize")
+    sb.write(fx.a2.paths.stdout, "\27[32mok\27[0m \27]8;;http://x\27\\link\27]8;;\27\\ \27[Hhome\n")
+    loader.reset(); I().release()
+    t:wait(3000, function() ui.flush(); return ui.text(ws.buf("inspector")):find("ok link home", 1, true) ~= nil end, "sanitized line")
+    ui.keys("c"); ui.flush()
+    t:eq(require("aiswarm.view_state").output.ansi_color, true)
+    local buf_text = ui.text(ws.buf("inspector"))
+    t:ok(not buf_text:find("\27", 1, true), "no escape bytes reach the buffer")
+    local green = false
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(ws.buf("inspector"), -1, 0, -1, { details = true })) do if m[4].hl_group == "AISwarmAnsiGreen" then green = true end end
+    t:ok(green, "SGR green rendered as a highlight")
+  end },
 }

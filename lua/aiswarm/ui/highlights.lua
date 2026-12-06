@@ -14,6 +14,12 @@ H.GROUPS = {
   AISwarmRowSelected = "CursorLine",
   AISwarmBadgeAttention = "DiagnosticError", AISwarmBadgeRunning = "DiagnosticInfo",
   AISwarmBadgeDone = "DiagnosticOk", AISwarmBadgeBlocked = "DiagnosticWarn",
+  -- SGR colours for the optional coloured Output view (SDD-208)
+  AISwarmAnsiBlack = "Comment", AISwarmAnsiRed = "DiagnosticError", AISwarmAnsiGreen = "DiagnosticOk", AISwarmAnsiYellow = "DiagnosticWarn",
+  AISwarmAnsiBlue = "DiagnosticInfo", AISwarmAnsiMagenta = "Constant", AISwarmAnsiCyan = "DiagnosticHint", AISwarmAnsiWhite = "Normal",
+  AISwarmAnsiBrightBlack = "NonText", AISwarmAnsiBrightRed = "ErrorMsg", AISwarmAnsiBrightGreen = "String", AISwarmAnsiBrightYellow = "WarningMsg",
+  AISwarmAnsiBrightBlue = "Function", AISwarmAnsiBrightMagenta = "Special", AISwarmAnsiBrightCyan = "Type", AISwarmAnsiBrightWhite = "Title",
+  AISwarmAnsiBold = "Bold",
 }
 H.STATE = { running = "AISwarmRunning", queued = "AISwarmQueued", blocked = "AISwarmBlocked", succeeded = "AISwarmDone", failed = "AISwarmFailed",
   cancelled = "AISwarmCancelled", starting = "AISwarmRunning", stale = "AISwarmStale" }

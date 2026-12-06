@@ -473,4 +473,141 @@ return {
     ws._released = false; ws.on_close()
     t:eq(ws.has_motion_timer(), false, "on_close() stops motion timer cleanly")
   end },
+  -- ------------------------------------------------------------ SDD-205
+  { id = "workspace.attention_escalation_badges_and_jumps", tasks = { "SDD-205" }, suites = { "core" }, isolated = true, run = function(t)
+    pl.unload()
+    local A = require("aiswarm")
+    local S = store(); S.reset(); local Vs = V(); Vs.reset()
+    local tasks_ui = require("aiswarm.ui.tasks")
+    local ws = require("aiswarm.ui.workspace")
+    S.apply_snapshot(fx.snapshot(12))   -- running: T-001, T-007; failed: T-004, T-010
+    local c0 = S.counts()
+    t:eq(c0.attention, 2); t:eq(c0.running, 2); t:eq(c0.states.running, 2)
+    -- (a) input_required escalates a running task immediately; t.state stays truthful
+    local t1 = S.task("T-001")
+    t1.health = { input_required = { request_id = "req-1", prompt = "approve?" }, activity_at = "2026-09-14T02:00:00Z" }
+    S.emit({ kind = "health", ids = { "T-001" } })
+    local c1 = S.counts()
+    t:eq(c1.attention, 3, "input_required moves the task into ATTENTION"); t:eq(c1.running, 1); t:eq(c1.states.running, 2, "state counts stay truthful")
+    t:eq(t1.state, "running"); t:eq(S.attention["T-001"].reason, "input_required"); t:eq(S.attention["T-001"].acknowledged, false)
+    -- stale telemetry escalates too, and sorts after input requests and failures
+    local t7 = S.task("T-007")
+    t7.health = { stale = true, stale_for_s = 30, heartbeat_at = "2026-09-14T01:59:00Z" }
+    S.emit({ kind = "health", ids = { "T-007" } })
+    t:eq(S.counts().attention, 4)
+    local order = vim.tbl_map(function(x) return x.id end, S.grouped({ group = "all", text = "" }).groups.attention)
+    t:eq(order[1], "T-001", "input request ranks first: " .. table.concat(order, ","))
+    t:eq(order[#order], "T-007", "stale ranks last: " .. table.concat(order, ","))
+    -- acknowledgement survives re-emits of the same episode; a new request raises it again
+    S.acknowledge("T-001"); S.emit({ kind = "health", ids = { "T-001" } })
+    t:eq(S.attention["T-001"].acknowledged, true, "same episode keeps acknowledgement")
+    t1.health.input_required = { request_id = "req-2" }; S.emit({ kind = "health", ids = { "T-001" } })
+    t:eq(S.attention["T-001"].acknowledged, false, "new input request re-raises attention")
+    -- sub-badges on attention rows
+    local text = table.concat(vim.tbl_map(function(l) return l[1] end, tasks_ui.build(S, Vs, { width = 90, motion = false })), "\n")
+    t:match(text, "%[INPUT%]"); t:match(text, "%[STALE%]"); t:match(text, "%[FAILED%]")
+    -- (c) ]a / [a cycle attention tasks, expand a collapsed group, and move the cursor
+    local buf = vim.api.nvim_create_buf(false, true)
+    ws.bufs.tasks = buf
+    local w = vim.api.nvim_open_win(buf, true, { relative = "editor", row = 1, col = 1, width = 90, height = 40 })
+    ws.wins.tasks = { win = w, buf = buf, valid = function(self) return vim.api.nvim_win_is_valid(self.win) end }
+    ws.layout = { closed = false, root = { valid = function() return false end, opts = {} } }
+    ws.mode = "wide"
+    local project = require("aiswarm.project")
+    local prev_project = project.current
+    project.current = { root = "/fixture/project/.aiswarm", schema = "v3" }
+    S.connection.state = "live"
+    t:defer(function() project.current = prev_project; ws.stop_motion_timer(); pcall(vim.api.nvim_win_close, w, true); ws.layout = nil; ws.wins = {}; ws.bufs = {} end)
+    local attn = vim.tbl_map(function(x) return x.id end, S.grouped(Vs.filter).groups.attention)
+    Vs.select("T-002", nil); Vs.collapsed.attention = true
+    t:eq(ws.jump_attention(1), attn[1], "]a from outside the group selects the first attention task")
+    t:eq(Vs.collapsed.attention, false, "collapsed ATTENTION group expanded")
+    t:eq(ws.rowmap[vim.api.nvim_win_get_cursor(w)[1]].task_id, attn[1], "cursor on the selected row")
+    t:eq(ws.jump_attention(1), attn[2])
+    t:eq(ws.jump_attention(-1), attn[1])
+    t:eq(ws.jump_attention(-1), attn[#attn], "[a wraps to the last attention task")
+    -- (b) clearing input_required / stale returns tasks to RUNNING
+    t1.health.input_required = nil; S.emit({ kind = "health", ids = { "T-001" } })
+    t7.health.stale = false; S.emit({ kind = "health", ids = { "T-007" } })
+    local c2 = S.counts()
+    t:eq(c2.attention, 2, "cleared health returns to RUNNING"); t:eq(c2.running, 2)
+    t:eq(S.attention["T-001"], nil); t:eq(S.attention["T-007"], nil)
+    -- no attention tasks -> quiet notice
+    for _, id in ipairs({ "T-004", "T-010" }) do S.task(id).state = "succeeded" end
+    S._refresh_attention(); S.emit({ kind = "control" })
+    local notes = pl.capture_notify(function() t:eq(ws.jump_attention(1), nil) end)
+    t:ok(#notes >= 1 and tostring(notes[1].msg or notes[1]):find("no attention tasks", 1, true), "quiet notice: " .. vim.inspect(notes))
+  end },
+  -- ------------------------------------------------------------ SDD-209
+  { id = "activity.pin_scope_attempt_filter_gutters_and_medium_feed", tasks = { "SDD-209" }, suites = { "core" }, run = function(t)
+    need_snacks(t); ui.screen(140, 45)
+    local root, A = ui.board_with_tasks(t, 3, { name = "feed" })
+    A.refresh = function(cb) if cb then cb(nil, "fixture-backed") end end
+    local ws = ui.open(t)
+    local S, Vs = store(), V()
+    local OLD, NEW = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
+    S.attempts[OLD] = { attempt_id = OLD, task_id = "T-001", ordinal = 1, state = "failed" }
+    S.attempts[NEW] = { attempt_id = NEW, task_id = "T-001", ordinal = 2, state = "running" }
+    S.task("T-001").current_attempt_id = NEW; S.task("T-001").attempts = { OLD, NEW }
+    local n = 0
+    local function rec(task, aid, kind, level, text)
+      n = n + 1
+      S.apply_activity({ event_id = "feed-" .. n, ts = ("2026-09-14T00:00:%02dZ"):format(n), task_id = task, attempt_id = aid, kind = kind, level = level, text = text })
+    end
+    rec("T-001", OLD, "progress", "info", "old attempt work")
+    rec("T-001", NEW, "progress", "info", "new attempt work")
+    rec("T-001", NEW, "error", "error", "new attempt boom")
+    rec("T-002", nil, "lifecycle", "info", "other task started")
+    ui.flush()
+    -- (a) p in the Activity tray pins the feed, never the inspector
+    Vs.select("T-001", nil); ws.focus("activity"); ui.flush()
+    t:eq(Vs.pinned, nil)
+    ui.keys("p"); ui.flush()
+    t:eq(Vs.feed.pinned and Vs.feed.pinned.task_id, "T-001", "p pins the feed"); t:eq(Vs.pinned, nil, "inspector pin untouched")
+    local text = ui.text(ws.buf("activity"))
+    t:match(text, "pinned to T%-001 · all attempts"); t:ok(not text:find("other task started", 1, true), "pinned feed hides other tasks")
+    t:match(text, "old attempt work"); t:match(text, "new attempt work")
+    ui.keys("a"); ui.flush()
+    text = ui.text(ws.buf("activity"))
+    t:match(text, "attempt #2"); t:ok(not text:find("old attempt work", 1, true), "a narrows the pinned feed to the current attempt")
+    ui.keys("a"); ui.keys("p"); ui.flush()
+    t:eq(Vs.feed.pinned, nil, "p again unpins")
+    -- severity gutters: the error record carries a coloured bar
+    local gut = false
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(ws.buf("activity"), -1, 0, -1, { details = true })) do
+      if m[3] == 0 and m[4].hl_group == "AISwarmFailed" then gut = true end
+    end
+    t:ok(gut, "error record has an AISwarmFailed gutter at column 0")
+    t:match(ui.text(ws.buf("activity")), "┃")
+    -- (b) attempt:<id> (unique prefix accepted) filters the feed to that attempt
+    local orig_input = vim.ui.input
+    t:defer(function() vim.ui.input = orig_input end)
+    vim.ui.input = function(_, cb) cb("attempt:aaaaaaaa") end
+    require("aiswarm.ui.activity").prompt_filter(); ui.flush()
+    text = ui.text(ws.buf("activity"))
+    t:match(text, "old attempt work"); t:ok(not text:find("new attempt", 1, true) and not text:find("other task", 1, true), "only attempt " .. OLD)
+    t:eq(Vs.feed.filters.attempt_id, OLD)
+    vim.ui.input = function(_, cb) cb("") end
+    require("aiswarm.ui.activity").prompt_filter(); ui.flush()
+    -- (d) a in the inspector Activity tab: single attempt vs all attempts
+    ws.inspect("T-001", nil, "activity"); ui.flush()
+    text = ui.text(ws.buf("inspector"))
+    t:match(text, "attempt #2"); t:ok(not text:find("old attempt work", 1, true))
+    ui.keys("a"); ui.flush()
+    text = ui.text(ws.buf("inspector"))
+    t:match(text, "all attempts"); t:match(text, "old attempt work"); t:match(text, "new attempt work")
+    ui.keys("a"); ui.flush()
+    -- (c) medium layout: :AISwarm activity shows the combined all-agents feed
+    ui.screen(100, 30); ws.relayout(); ui.flush()   -- interior ≥ 80×24: medium (the plan's 90×26 resolves to narrow)
+    t:eq(ws.mode, "medium")
+    require("aiswarm.ui").activity(); ui.flush()
+    text = ui.text(ws.buf("inspector"))
+    t:match(text, "Combined: All agents"); t:match(text, "T%-001%s+%S+%s+error"); t:match(text, "T%-002%s+%S+%s+lifecycle")
+    -- Enter on a feed row inspects that task's own activity
+    local row; for i, r in pairs(require("aiswarm.ui.inspector").rows) do if r.feed and r.task_id == "T-002" then row = i end end
+    t:ok(row, "combined feed rows are actionable")
+    ws.focus("inspector"); vim.api.nvim_win_set_cursor(ws.win_of("inspector"), { row, 0 }); ui.keys("<CR>"); ui.flush()
+    t:eq(Vs.target(), "T-002"); t:eq(Vs.feed.medium_combined, false)
+    t:ok(not ui.text(ws.buf("inspector")):find("Combined", 1, true), "task-scoped activity after Enter")
+  end },
 }

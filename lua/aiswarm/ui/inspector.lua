@@ -35,7 +35,8 @@ function M.load(kind, path, opts)
   local key = key_for(kind, task_id, attempt_id)
   local entry = M.loaded[key]
   if entry and entry.path == path and entry.status ~= "loading" and not entry.revalidate and not opts.refresh then
-    if not (opts.live and entry.loaded_at and (vim.uv.now() - entry.loaded_at) > (opts.live_ms or 1000)) then return entry end
+    local polled = entry.checked_at or entry.loaded_at
+    if not (opts.live and polled and (vim.uv.now() - polled) > (opts.live_ms or 1000)) then return entry end
   end
   if entry and entry.reloading and entry.path == path then return entry end
   M.token = M.token + 1
@@ -46,11 +47,31 @@ function M.load(kind, path, opts)
     entry = { status = "loading", path = path, token = token }
   end
   M.loaded[key] = entry
-  loader.read(path, { max_bytes = opts.max_bytes, tail = opts.tail, delay_ms = opts.delay_ms, is_current = function()
+  -- SDD-208: a live output view that already holds lines asks only for the bytes appended since
+  local incremental = kind:match("^output") and entry.reloading and entry.lines and entry.size and entry.status == "content" and not opts.refresh
+  loader.read(path, { max_bytes = opts.max_bytes, tail = opts.tail, delay_ms = opts.delay_ms,
+    prev_size = incremental and entry.size or nil, prev_ino = incremental and entry.ino or nil, prev_mtime = incremental and entry.mtime or nil,
+    is_current = function()
     local t2, a2 = V.target()
     return t2 == task_id and a2 == attempt_id and M.loaded[key] and M.loaded[key].token == token
   end }, function(res)
-    res.path, res.token, res.loaded_at = path, token, vim.uv.now()
+    local now = vim.uv.now()
+    if res.status == "unchanged" then
+      -- nothing new: keep lines and the render memo; only the poll clock moves
+      local e = M.loaded[key]
+      e.reloading, e.checked_at = false, now
+      return
+    end
+    if res.status == "delta" then
+      local e = M.loaded[key]
+      M.append_delta(e, res.text)
+      e.size, e.mtime, e.ino = res.size, res.mtime, res.ino
+      e.reloading, e.counted, e.loaded_at, e.checked_at, e.token = false, false, now, now, token
+      M.sizes[key] = res.size
+      R.mark("inspector")
+      return
+    end
+    res.path, res.token, res.loaded_at = path, token, now
     -- lines appended since the previous load of this artifact (from file growth, not the capped view)
     local prev_size = M.sizes[key]
     if res.status == "content" and prev_size and res.size and res.size > prev_size and res.text then
@@ -60,6 +81,7 @@ function M.load(kind, path, opts)
     if res.size then M.sizes[key] = res.size end
     if res.status == "content" and kind:match("^output") then
       local lines = vim.split(res.text, "\n", { plain = true })
+      res.partial = res.text ~= "" and res.text:sub(-1) ~= "\n"
       if lines[#lines] == "" then table.remove(lines) end
       if #lines > M.LIMITS.output_lines then
         local keep = {}
@@ -73,6 +95,28 @@ function M.load(kind, path, opts)
   end)
   return M.loaded[key]
 end
+--- Append newly read bytes to a loaded output entry: split only the delta, join a partial last
+--- line, trim the front to LIMITS.output_lines, and count appended lines for unread accounting.
+function M.append_delta(e, text)
+  if text == "" then e.new_lines = 0; return end
+  local pieces = vim.split(text, "\n", { plain = true })
+  local ends_nl = text:sub(-1) == "\n"
+  if ends_nl then table.remove(pieces) end
+  local lines = e.lines
+  local first = 1
+  if e.partial and #lines > 0 then lines[#lines] = lines[#lines] .. (pieces[1] or ""); first = 2 end
+  for i = first, #pieces do lines[#lines + 1] = pieces[i] end
+  e.partial = not ends_nl
+  e.new_lines = select(2, text:gsub("\n", ""))
+  local limit = M.LIMITS.output_lines
+  if #lines > limit then
+    local drop = #lines - limit
+    table.move(lines, drop + 1, #lines, 1)
+    for i = #lines, limit + 1, -1 do lines[i] = nil end
+    e.truncated = true
+  end
+end
+
 function M.release()
   for _, e in pairs(M.loaded) do e.revalidate = true end
   M.token = M.token + 1
@@ -175,18 +219,40 @@ function M.build_overview(task, attempt, width)
   return lines
 end
 
+--- True when the Activity tab shows the combined all-agents feed (medium layout, SDD-209).
+function M.combined() return V.feed.medium_combined == true and ws().mode == "medium" end
+
+--- Inspector Activity: single attempt vs all attempts; in combined mode, back to the task's feed.
+function M.toggle_attempt_scope()
+  if M.combined() then V.feed.medium_combined = false
+  else V.feed.scope_all_attempts = not V.feed.scope_all_attempts end
+  V.version = V.version + 1
+  R.mark("inspector")
+end
+
 function M.build_activity(task, attempt, width)
-  local scope = { task_id = task.id, attempt_id = V.feed.scope_all_attempts and nil or (attempt and attempt.attempt_id or nil), min_level = V.feed.filters.min_level, show_hidden = V.feed.filters.show_hidden }
+  if M.combined() then
+    local Act = require("aiswarm.ui.activity")
+    local lines, rows = Act.build(width, { title = "[Combined: " .. Act.scope_label() .. " · a task view · / filter]" })
+    for row, r in pairs(rows) do M.rows[row] = { feed = true, task_id = r.task_id, attempt_id = r.attempt_id } end
+    return lines
+  end
+  local scope = { task_id = task.id, attempt_id = (not V.feed.scope_all_attempts and attempt) and attempt.attempt_id or nil, min_level = V.feed.filters.min_level, show_hidden = V.feed.filters.show_hidden }
   local recs = store.activity_for(scope)
   local lines = {}
-  local l = T.line(); l:add(("Activity · %s · %d records"):format(attempt and ("attempt " .. tostring(attempt.ordinal)) or "all", #recs), "AISwarmSection")
+  local label = (V.feed.scope_all_attempts or not attempt) and "all attempts" or ("attempt #" .. tostring(attempt.ordinal))
+  local l = T.line(); l:add(("Activity · %s · %d records"):format(label, #recs), "AISwarmSection")
   if not V.feed.follow then l:add(("  · view paused, %d unread (f resumes)"):format(V.output.unread or 0), "AISwarmBlocked") end
   lines[#lines + 1] = { l:build() }
   if #recs == 0 then lines[#lines + 1] = { "  no activity recorded for this attempt", { { 0, 40, "AISwarmMuted" } } } end
+  local Act = require("aiswarm.ui.activity")
+  local icons = T.icons()
   for _, r in ipairs(recs) do
     local row = T.line()
+    local g, ghl = Act.gutter(r, icons)
+    row:add(g, ghl)
     row:add(T.fit((r.ts or ""):match("T(%d%d:%d%d:%d%d)") or (r.ts or ""), 9), "AISwarmMuted")
-    row:add(T.fit(r.kind or "", 12), r.level == "error" and "AISwarmFailed" or r.level == "warn" and "AISwarmBlocked" or "AISwarmProvider")
+    row:add(T.fit(r.kind or "", 12), Act.kind_hl(r))
     row:add(T.truncate(T.sanitize(r.text or ""), math.max(10, width - 30)), r.level == "error" and "AISwarmFailed" or "AISwarmValue")
     if r.count and r.count > 1 then row:add(("  ×%d"):format(r.count), "AISwarmMuted") end
     if r.provenance then row:add("  " .. r.provenance, "AISwarmHint") end
@@ -206,13 +272,44 @@ function M.build_output(task, attempt, paths, width)
   if paths.legacy then l:add(" · legacy merged transcript", "AISwarmMuted") end
   l:add(V.output.follow and "  · following" or ("  · view paused, " .. tostring(V.output.unread) .. " new lines (f resumes, G jumps)"), V.output.follow and "AISwarmMuted" or "AISwarmBlocked")
   if entry.truncated then l:add("  · showing the last part; o opens the full transcript", "AISwarmBlocked") end
+  if V.output.ansi_color then l:add("  · colour", "AISwarmMuted") end
+  local search_at = l.len
   lines[#lines + 1] = { l:build() }
   if entry.status == "loading" then lines[#lines + 1] = { "  loading…", { { 0, 10, "AISwarmMuted" } } }
   elseif entry.status == "missing" then lines[#lines + 1] = { task.state == "running" and "  no output yet" or "  no output was captured for this attempt", { { 0, 50, "AISwarmMuted" } } }
   elseif entry.status == "empty" then lines[#lines + 1] = { "  (zero bytes of output)", { { 0, 24, "AISwarmMuted" } } }
   elseif entry.status == "error" then lines[#lines + 1] = { "  read failed: " .. tostring(entry.error) .. "  (Ctrl-r to retry)", { { 0, 80, "AISwarmFailed" } } }
   else
-    for _, ln in ipairs(entry.lines or {}) do lines[#lines + 1] = { T.sanitize(ln), stream == "stderr" and { { 0, #T.sanitize(ln), "AISwarmStderr" } } or {} } end
+    local color = V.output.ansi_color
+    local needle = V.output.search and V.output.search ~= "" and V.output.search:lower() or nil
+    local matches = {}
+    for _, ln in ipairs(entry.lines or {}) do
+      local text, spans
+      if color then text, spans = T.parse_sgr(ln) else text = T.sanitize(ln); spans = {} end
+      if stream == "stderr" then table.insert(spans, 1, { 0, #text, "AISwarmStderr" }) end
+      if needle then
+        local lower, from, hit = text:lower(), 1, false
+        while true do
+          local a, b = lower:find(needle, from, true)
+          if not a then break end
+          spans[#spans + 1] = { a - 1, b, "Search", 4200 }; hit = true
+          from = b + 1
+        end
+        if hit then matches[#matches + 1] = #lines + 1 end
+      end
+      lines[#lines + 1] = { text, spans }
+    end
+    if needle then
+      -- active match: IncSearch over its Search spans; header shows [k/N]
+      local k
+      for i, row in ipairs(matches) do if row == V.output.match then k = i end end
+      if k then for _, sp in ipairs(lines[matches[k]][2]) do if sp[3] == "Search" then sp[3], sp[4] = "IncSearch", 4300 end end end
+      local info = #matches > 0 and ("  · /%s [%s/%d]"):format(V.output.search, k and tostring(k) or "-", #matches) or ("  · /%s no matches"):format(V.output.search)
+      local head = lines[1]
+      head[1] = head[1] .. info
+      head[2][#head[2] + 1] = { search_at, #head[1], #matches > 0 and "AISwarmAccent" or "AISwarmBlocked" }
+    end
+    M.search_matches = matches
   end
   return lines, entry
 end
@@ -312,6 +409,8 @@ end
 
 -- ---------------------------------------------------------------- render
 function M.render()
+  -- D09: row targets belong to the tab being rendered; Enter/d on any other tab is a strict no-op
+  M.rows = {}
   local W = ws()
   local buf = W.buf("inspector")
   if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
@@ -323,9 +422,10 @@ function M.render()
   if task and (tab == "output" or tab == "report") then
     local k = key_for(tab .. ":" .. V.output.stream, task_id, attempt_id)
     local e = M.loaded[k]
-    local memo = table.concat({ task_id, tostring(attempt_id), tab, V.output.stream, tostring(V.output.wrap), tostring(V.output.follow), tostring(e and e.loaded_at), tostring(e and e.status), tostring(V.version), tostring(task.revision), tostring(task.state) }, "|")
+    local memo = table.concat({ task_id, tostring(attempt_id), tab, V.output.stream, tostring(V.output.wrap), tostring(V.output.follow), tostring(V.output.search), tostring(V.output.match), tostring(V.output.ansi_color), tostring(e and e.loaded_at), tostring(e and e.status), tostring(V.version), tostring(task.revision), tostring(task.state) }, "|")
     if M._memo == memo and e and e.status ~= "loading" and not e.revalidate and not e.reloading then
-      if e.loaded_at and task.state == "running" and (vim.uv.now() - e.loaded_at) > 1000 then M.load(tab == "output" and ("output:" .. V.output.stream) or "report", e.path, { max_bytes = tab == "output" and M.LIMITS.output_bytes or M.LIMITS.report_bytes, tail = tab == "output", live = true }) end
+      local polled = e.checked_at or e.loaded_at
+      if polled and task.state == "running" and (vim.uv.now() - polled) > 1000 then M.load(tab == "output" and ("output:" .. V.output.stream) or "report", e.path, { max_bytes = tab == "output" and M.LIMITS.output_bytes or M.LIMITS.report_bytes, tail = tab == "output", live = true }) end
       return
     end
     M._memo = memo
@@ -409,6 +509,71 @@ function M.jump_end()
   R.mark("inspector")
 end
 function M.toggle_stream() V.output.stream = V.output.stream == "stdout" and "stderr" or "stdout"; V.output.unread = 0; R.mark("inspector") end
+-- ---------------------------------------------------------------- output search & colour (SDD-208)
+M.search_matches = {}
+local function bump_view() V.version = V.version + 1 end
+
+--- Jump to the next (dir = 1) / previous (dir = -1) match from the cursor, wrapping.
+function M.search_next(dir, inclusive)
+  if M.tab() ~= "output" or not V.output.search or V.output.search == "" then return nil end
+  local matches = M.search_matches or {}
+  if #matches == 0 then A().notify("no matches for /" .. V.output.search); return nil end
+  local win = ws().win_of("inspector")
+  local row = win and vim.api.nvim_win_get_cursor(win)[1] or 1
+  local target
+  if dir >= 0 then
+    for _, r in ipairs(matches) do if r > row or (inclusive and r == row) then target = r; break end end
+    target = target or matches[1]
+  else
+    for i = #matches, 1, -1 do if matches[i] < row then target = matches[i]; break end end
+    target = target or matches[#matches]
+  end
+  V.output.follow = false
+  V.output.match = target
+  bump_view()
+  M.render()
+  if win then
+    M._setting = true
+    pcall(vim.api.nvim_win_set_cursor, win, { target, 0 })
+    M._setting = false
+  end
+  return target
+end
+
+--- Prompt for a case-insensitive literal search over the loaded Output; empty input clears it.
+function M.prompt_search()
+  vim.ui.input({ prompt = "search output: ", default = V.output.search or "" }, function(text)
+    if text == nil then return end
+    M.set_search(text)
+  end)
+end
+
+function M.set_search(text)
+  if text == nil or text == "" then return M.clear_search() end
+  local was_following = V.output.follow
+  V.output.search, V.output.match = text, nil
+  V.output.follow, V.output.unread = false, 0   -- searching pauses following
+  bump_view()
+  M.render()
+  -- a following view sits at the end: start from the top; a paused view searches from the cursor
+  local win = ws().win_of("inspector")
+  if was_following and win then M._setting = true; pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 }); M._setting = false end
+  return M.search_next(1, true)
+end
+
+function M.clear_search()
+  if not V.output.search then return false end
+  V.output.search, V.output.match = nil, nil
+  bump_view(); R.mark("inspector")
+  return true
+end
+
+function M.toggle_color()
+  if M.tab() ~= "output" then return A().notify("colour applies to the Output tab") end
+  V.output.ansi_color = not V.output.ansi_color
+  bump_view(); R.mark("inspector")
+end
+
 function M.toggle_wrap() V.output.wrap = not V.output.wrap; R.mark("inspector") end
 
 function M.enter()
@@ -416,6 +581,10 @@ function M.enter()
   local row = vim.api.nvim_win_get_cursor(win)[1]
   local entry = M.rows[row]
   if not entry then return end
+  if entry.feed then
+    if entry.task_id and store.task(entry.task_id) then ws().inspect(entry.task_id, entry.attempt_id, "activity") end
+    return
+  end
   if entry.attempt_id then
     V.select(V.target(), entry.attempt_id); if V.pinned then V.pinned.attempt_id = entry.attempt_id end
     V.set_tab("overview"); R.mark("inspector"); return
@@ -424,7 +593,7 @@ function M.enter()
     local path = entry.file.path
     if not path:match("^/") then path = (entry.cwd or vim.uv.cwd()) .. "/" .. path end
     if vim.uv.fs_stat(path) then
-      ws().close(); vim.cmd.edit(vim.fn.fnameescape(path))
+      ws().suspend(); vim.cmd.edit(vim.fn.fnameescape(path))
     else
       A().warn(("file not found: %s (reported path; resolved against %s)"):format(path, entry.cwd or "cwd"))
     end
@@ -438,9 +607,9 @@ function M.diff_at_cursor()
   local path = entry.file.path
   if not path:match("^/") then path = (entry.cwd or vim.uv.cwd()) .. "/" .. path end
   if vim.fn.exists(":DiffviewOpen") == 2 then
-    ws().close(); vim.cmd("DiffviewOpen -- " .. vim.fn.fnameescape(path))
+    ws().suspend(); vim.cmd("DiffviewOpen -- " .. vim.fn.fnameescape(path))
   elseif vim.fn.executable("git") == 1 and vim.uv.fs_stat(path) then
-    ws().close(); vim.cmd.edit(vim.fn.fnameescape(path)); vim.cmd("silent! Gdiffsplit")
+    ws().suspend(); vim.cmd.edit(vim.fn.fnameescape(path)); vim.cmd("silent! Gdiffsplit")
   else
     A().warn("no diff tool available (install diffview.nvim or vim-fugitive); the file itself opens with Enter")
   end
@@ -453,9 +622,12 @@ function M.open_transcript(target)
   local paths = M.paths(task, attempt)
   local path = V.output.stream == "stderr" and paths.stderr or paths.stdout
   if not path or not vim.uv.fs_stat(path) then return A().warn("no transcript file for " .. task.id) end
-  ws().close()
+  ws().suspend({ transient = true })
   vim.cmd.edit(vim.fn.fnameescape(path))
-  vim.bo.modifiable = false
+  local buf = vim.api.nvim_get_current_buf()
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].readonly = true
+  ws().attach_return(buf)
 end
 
 return M
